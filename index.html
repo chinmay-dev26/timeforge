@@ -5,7 +5,7 @@
 
   HOW TO RUN IT
   - Double-click this file to open it in Chrome, Safari or Edge (needs internet to load React and fonts).
-  - This copy is the hosted version: index.html plus manifest.webmanifest, sw.js and icons/.
+  - This copy is the hosted version: index.html plus manifest.webmanifest, sw.js, privacy.html and the four icon .png files.
     Upload the whole folder to GitHub Pages (free) to get a shareable link students can install.
   - After changing index.html, bump VERSION in sw.js or phones keep the old copy.
   - Data is saved in the browser (localStorage key "timeforge:v2").
@@ -49,8 +49,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="TimeForge">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Manrope:wght@400;500;600;700;800&family=Inter:wght@400;600;800&family=Outfit:wght@400;600;800&family=Syne:wght@400;600;800&family=Plus+Jakarta+Sans:wght@400;600;800&family=Playfair+Display:wght@400;700&family=DM+Mono:wght@400;500&display=swap">
@@ -120,7 +120,9 @@ b{font-weight:700}
 @media (max-width:680px){.grid2{grid-template-columns:1fr}.stats4{grid-template-columns:repeat(2,1fr)}}
 
 /* ---------- Header ---------- */
-.hdr{position:sticky;top:env(safe-area-inset-top,0px);z-index:50;background:var(--bg);border-bottom:1px solid var(--b)}
+.hdr{position:sticky;top:env(safe-area-inset-top,0px);z-index:50;background:var(--bg);border-bottom:1px solid var(--b);transition:transform .25s ease}
+.hdr.hdr-away{transform:translateY(-110%)}
+body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top,0px);background:var(--bg);z-index:60}
 .hdr-row{display:flex;align-items:center;gap:12px;max-width:1040px;margin:0 auto;padding:12px 16px 8px}
 .brand{display:flex;align-items:center;gap:10px;margin-right:auto;min-width:0}
 .logo{width:38px;height:38px;border-radius:12px;background:var(--ac);color:var(--on-ac);display:grid;place-items:center;font-size:18px;box-shadow:0 0 24px var(--ac-glow);flex-shrink:0}
@@ -1762,6 +1764,20 @@ function offlinePlan(S, A, rules) {
     }
   };
 }
+function BoltMark() {
+  return React.createElement("svg", {
+    viewBox: "112 52 288 408",
+    width: "52%",
+    height: "52%",
+    "aria-hidden": "true"
+  }, React.createElement("path", {
+    d: "M286 70 L132 286 L236 286 L214 442 L380 214 L274 214 Z",
+    fill: "currentColor",
+    stroke: "currentColor",
+    strokeWidth: 14,
+    strokeLinejoin: "round"
+  }));
+}
 function upcomingQueue(tasks, skipId) {
   const now = new Date(),
     nowM = now.getHours() * 60 + now.getMinutes();
@@ -2239,7 +2255,7 @@ function Onboarding({
     className: "ob-hello"
   }, React.createElement("div", {
     className: "logo logo-lg"
-  }, "⚡"), React.createElement("h1", {
+  }, React.createElement(BoltMark, null)), React.createElement("h1", {
     className: "ob-title"
   }, "TimeForge"), React.createElement("p", {
     className: "ob-sub"
@@ -4671,7 +4687,7 @@ function App() {
     className: "brand"
   }, React.createElement("div", {
     className: "logo"
-  }, "⚡"), React.createElement("div", null, React.createElement("div", {
+  }, React.createElement(BoltMark, null)), React.createElement("div", null, React.createElement("div", {
     className: "brand-n"
   }, "TimeForge"), React.createElement("div", {
     className: "brand-s"
@@ -5133,6 +5149,25 @@ function App() {
   const el = document.getElementById("root");
   if (ReactDOM.createRoot) ReactDOM.createRoot(el).render(React.createElement(App, null));else ReactDOM.render(React.createElement(App, null), el);
 })();
+})();
+</script>
+<script>
+/* Header hides while scrolling down and returns on any scroll up (or near the top). */
+(function () {
+  var last = window.scrollY, ticking = false;
+  function update() {
+    ticking = false;
+    var hdr = document.querySelector(".hdr");
+    if (!hdr) return;
+    var y = window.scrollY;
+    if (y < 80 || hdr.querySelector(":focus-visible")) hdr.classList.remove("hdr-away");
+    else if (y > last + 6) hdr.classList.add("hdr-away");
+    else if (y < last - 6) hdr.classList.remove("hdr-away");
+    if (Math.abs(y - last) > 6 || y < 80) last = y;
+  }
+  window.addEventListener("scroll", function () {
+    if (!ticking) { ticking = true; requestAnimationFrame(update); }
+  }, { passive: true });
 })();
 </script>
 <script>
