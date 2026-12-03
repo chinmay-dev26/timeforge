@@ -869,8 +869,8 @@ const GUIDE = [{
 }, {
   icon: "🛡️",
   title: "Guard",
-  desc: "Pick the apps that steal your time. Log a strike each time you slip. Three strikes locks the app for the day and earns Guard XP.",
-  tip: "21 clean days rewires the habit."
+  desc: "Deep Focus sessions you can't quit on a whim, a 10-second waiting room before every break, and a guide to switching on your phone's own app blocking.",
+  tip: "Resist one urge a day to build your streak."
 }, {
   icon: "⚙️",
   title: "Settings",
@@ -1266,7 +1266,14 @@ function freshState() {
         ...b
       })),
       streak: 0,
-      xp: 0
+      xp: 0,
+      hist: [],
+      today: {
+        deepMin: 0,
+        deepDone: 0,
+        quit: 0
+      },
+      brk: null
     },
     chats: [],
     activeChat: null,
@@ -1305,6 +1312,18 @@ function mergeState(s) {
     ...(s.guard || {})
   };
   if (!Array.isArray(out.guard.blocks) || !out.guard.blocks.length) out.guard.blocks = f.guard.blocks;
+  out.guard.blocks = out.guard.blocks.map(b => ({
+    used: 0,
+    resisted: 0,
+    saved: 0,
+    ...b
+  }));
+  if (!Array.isArray(out.guard.hist)) out.guard.hist = [];
+  out.guard.today = {
+    ...f.guard.today,
+    ...(out.guard.today || {})
+  };
+  if (out.guard.brk && !(out.guard.brk.until > Date.now())) out.guard.brk = null;
   ["tasks", "events", "learned", "chats"].forEach(k => {
     if (!Array.isArray(out[k])) out[k] = [];
   });
@@ -1582,11 +1601,27 @@ function rollover(s) {
     skipped: false,
     completedAt: undefined
   }));
-  const blocks = s.guard.blocks.map(b => ({
+  // Guard: a good day = resisted at least one urge or finished a Deep Focus session,
+  // and never went over an app's limit. Good days build the streak; anything else resets it.
+  const G0 = s.guard,
+    td = G0.today || {};
+  const resisted = G0.blocks.reduce((n, b) => n + (b.resisted || 0), 0);
+  const overAny = G0.blocks.some(b => b.on && (b.used || 0) > b.lim);
+  const goodDay = (resisted > 0 || (td.deepDone || 0) > 0) && !overAny;
+  const hist = (G0.hist || []).concat([{
+    day: prev,
+    resisted,
+    used: G0.blocks.reduce((n, b) => n + (b.used || 0), 0),
+    deepMin: td.deepMin || 0,
+    over: overAny
+  }]).slice(-60);
+  const blocks = G0.blocks.map(b => ({
     ...b,
     s: 0,
     locked: false,
-    saved: 0
+    saved: 0,
+    used: 0,
+    resisted: 0
   }));
   return {
     s: {
@@ -1596,7 +1631,15 @@ function rollover(s) {
       events: events.slice(-800),
       guard: {
         ...s.guard,
-        blocks
+        blocks,
+        hist,
+        today: {
+          deepMin: 0,
+          deepDone: 0,
+          quit: 0
+        },
+        brk: null,
+        streak: goodDay ? (G0.streak || 0) + 1 : 0
       }
     },
     summary: {
@@ -2597,35 +2640,63 @@ function FocusScreen({
   task,
   name,
   onExit,
-  onComplete
+  onComplete,
+  mins,
+  deep,
+  onDeepEnd
 }) {
-  const total = task && task.duration ? task.duration * 60 : 0;
-  const [secs, setSecs] = useState(0);
-  const [on, setOn] = useState(true);
+  const total = task && task.duration ? task.duration * 60 : mins ? mins * 60 : 0;
+  // Timed from the clock instead of counting ticks, so it stays right when the phone sleeps.
+  const [acc, setAcc] = useState(0);
+  const [runAt, setRunAt] = useState(() => Date.now());
+  const [endsAt] = useState(() => hm(new Date(Date.now() + total * 1000)));
+  const [, force] = useState(0);
   const [over, setOver] = useState(false);
+  const [bailAt, setBailAt] = useState(null);
+  const on = runAt !== null;
+  const secs = Math.floor(acc + (on ? (Date.now() - runAt) / 1000 : 0));
+  const locked = !!deep && !over;
+  const toggle = () => {
+    if (deep) return;
+    if (runAt !== null) {
+      setAcc(a => a + (Date.now() - runAt) / 1000);
+      setRunAt(null);
+    } else setRunAt(Date.now());
+  };
+  const ref = useRef({});
+  ref.current = {
+    toggle,
+    locked
+  };
   useEffect(() => {
-    if (!on) return;
-    const i = setInterval(() => setSecs(s => s + 1), 1000);
+    const i = setInterval(() => force(x => x + 1), 500);
     return () => clearInterval(i);
-  }, [on]);
+  }, []);
   useEffect(() => {
     if (total && secs >= total && !over) {
       setOver(true);
       beep();
-      sysNotify("Focus block complete", task ? task.title : "Nice work");
+      sysNotify(deep ? "Deep Focus complete" : "Focus block complete", task ? task.title : "Nice work");
+      if (deep && onDeepEnd) onDeepEnd(Math.round(total / 60), true);
     }
   }, [secs, total, over]);
   useEffect(() => {
     const f = e => {
-      if (e.key === "Escape") onExit();
+      if (e.key === "Escape" && !ref.current.locked) onExit();
       if (e.key === " " && e.target === document.body) {
         e.preventDefault();
-        setOn(o => !o);
+        ref.current.toggle();
       }
     };
     window.addEventListener("keydown", f);
     return () => window.removeEventListener("keydown", f);
   }, [onExit]);
+  const BAIL = 30;
+  const bailLeft = bailAt === null ? BAIL : Math.max(0, Math.ceil(BAIL - (Date.now() - bailAt) / 1000));
+  const quit = () => {
+    if (onDeepEnd) onDeepEnd(Math.floor(secs / 60), false);
+    onExit();
+  };
   const pct = total ? Math.min(100, secs / total * 100) : secs % 60 / 60 * 100;
   return React.createElement("div", {
     className: "screen focus"
@@ -2633,9 +2704,9 @@ function FocusScreen({
     className: "focus-in"
   }, React.createElement("p", {
     className: "muted"
-  }, task ? "Focus block" : "Free focus session"), React.createElement("h2", {
+  }, deep ? "Deep Focus" : task ? "Focus block" : "Free focus session"), React.createElement("h2", {
     className: "focus-title"
-  }, task ? task.title : "Stay locked in" + (name ? `, ${name}` : "")), React.createElement(Ring, {
+  }, task ? task.title : deep ? "Phone down. You've got this" + (name ? `, ${name}` : "") : "Stay locked in" + (name ? `, ${name}` : "")), React.createElement(Ring, {
     pct: pct,
     size: 260,
     stroke: 14
@@ -2645,18 +2716,38 @@ function FocusScreen({
     className: "small muted"
   }, total ? over ? "over time" : "remaining" : "elapsed")), over && React.createElement("p", {
     className: "focus-msg"
-  }, "Block complete. Mark it done or keep going."), React.createElement("div", {
-    className: "row gap center wrap mt"
+  }, deep ? "Session complete. That's real focus, banked." : "Block complete. Mark it done or keep going."), locked ? bailAt === null ? React.createElement("div", {
+    className: "mt"
+  }, React.createElement("p", {
+    className: "small muted"
+  }, "No pause and no exit until ", endsAt, ". Silence your phone or turn on Focus mode so nothing pulls you out."), React.createElement("button", {
+    className: "btn-link mt-s",
+    onClick: () => setBailAt(Date.now())
+  }, "Emergency exit")) : React.createElement("div", {
+    className: "box box-warn mt"
+  }, React.createElement("b", null, bailLeft > 0 ? `Waiting room: ${bailLeft}s` : "Still want to quit?"), React.createElement("p", {
+    className: "small muted mt-xs"
+  }, "This session won't count toward your Guard streak. Most urges fade in under a minute."), React.createElement("div", {
+    className: "row gap center wrap mt-s"
   }, React.createElement("button", {
+    className: "btn btn-ac",
+    onClick: () => setBailAt(null)
+  }, "Keep going"), React.createElement("button", {
+    className: "btn btn-ghost",
+    disabled: bailLeft > 0,
+    onClick: quit
+  }, "Quit session"))) : React.createElement("div", {
+    className: "row gap center wrap mt"
+  }, !deep && React.createElement("button", {
     className: "btn btn-ghost btn-lg",
-    onClick: () => setOn(o => !o)
+    onClick: toggle
   }, on ? "Pause" : "Resume"), task && !task.done && React.createElement("button", {
     className: "btn btn-ac btn-lg",
     onClick: () => onComplete(task.id)
   }, "Mark done"), React.createElement("button", {
-    className: "btn btn-ghost btn-lg",
+    className: deep ? "btn btn-ac btn-lg" : "btn btn-ghost btn-lg",
     onClick: onExit
-  }, "Exit")), React.createElement("p", {
+  }, deep ? "Finish" : "Exit")), !deep && React.createElement("p", {
     className: "small muted mt"
   }, "Space pauses. Esc exits.")));
 }
@@ -2913,6 +3004,141 @@ function FutureYouCalc({
     className: "note mt"
   }, "Add it as a daily task and TimeForge will protect that time for you.")));
 }
+const isIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+const isAndroid = () => /Android/i.test(navigator.userAgent);
+// Calendar times are "floating" local times, so they land at the same clock time the plan shows.
+function icsStamp(day, min) {
+  const d = new Date(day + "T00:00:00");
+  d.setMinutes(min);
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(d.getHours())}${pad(d.getMinutes())}00`;
+}
+const icsText = v => String(v || "").replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/([,;])/g, "\\$1");
+function buildICS(tasks, day, lead) {
+  const n = new Date(),
+    stamp = `${n.getUTCFullYear()}${pad(n.getUTCMonth() + 1)}${pad(n.getUTCDate())}T${pad(n.getUTCHours())}${pad(n.getUTCMinutes())}00Z`;
+  const ev = tasks.map(t => {
+    const m = toMin(t.scheduled);
+    return ["BEGIN:VEVENT", `UID:tf-${t.id}-${day}@timeforge`, `DTSTAMP:${stamp}`, `DTSTART:${icsStamp(day, m)}`, `DTEND:${icsStamp(day, m + (t.duration || 30))}`, `SUMMARY:${icsText(t.title)}`, `DESCRIPTION:${icsText("Planned in TimeForge. Open the app to start a focus block.")}`, "BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${icsText(t.title)}`, `TRIGGER:-PT${lead}M`, "END:VALARM", "END:VEVENT"].join("\r\n");
+  });
+  return ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//TimeForge//Planner//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", ...ev, "END:VCALENDAR"].join("\r\n") + "\r\n";
+}
+function gcalLink(t, day) {
+  const m = toMin(t.scheduled);
+  return "https://calendar.google.com/calendar/render?action=TEMPLATE&text=" + encodeURIComponent(t.title) + "&dates=" + icsStamp(day, m) + "/" + icsStamp(day, m + (t.duration || 30)) + "&details=" + encodeURIComponent("Planned in TimeForge");
+}
+// The waiting room before a break, like Opal's: breathe first, then name what you'll do.
+function PauseFlow({
+  b,
+  nextTask,
+  onResist,
+  onBreak
+}) {
+  const WAIT = 10;
+  const [t0] = useState(() => Date.now());
+  const [, force] = useState(0);
+  const [intent, setIntent] = useState("");
+  const left = Math.max(0, (b.lim || 0) - (b.used || 0));
+  const opts = [5, 10, 15].filter(m => m <= left);
+  const [mins, setMins] = useState(opts.length ? opts[Math.min(1, opts.length - 1)] : 0);
+  useEffect(() => {
+    const i = setInterval(() => force(x => x + 1), 250);
+    return () => clearInterval(i);
+  }, []);
+  const waited = Math.min(WAIT, (Date.now() - t0) / 1000);
+  const ready = waited >= WAIT;
+  return React.createElement(React.Fragment, null, React.createElement("h3", {
+    className: "h3"
+  }, b.icon, " Pause before ", b.app), !ready ? React.createElement("div", {
+    className: "center-t mt"
+  }, React.createElement("div", {
+    className: "row center"
+  }, React.createElement(Ring, {
+    pct: waited / WAIT * 100,
+    size: 150,
+    stroke: 10
+  }, React.createElement("div", {
+    className: "focus-time",
+    style: {
+      fontSize: 40
+    }
+  }, Math.ceil(WAIT - waited)))), React.createElement("p", {
+    className: "mt-s"
+  }, "Breathe in slowly... and out."), React.createElement("p", {
+    className: "small muted mt-xs"
+  }, nextTask ? `Up next: ${nextTask.title} at ${nextTask.scheduled}.` : "Ask yourself: is this what you meant to do right now?")) : left <= 0 ? React.createElement("div", {
+    className: "box box-warn mt"
+  }, React.createElement("b", null, "You've used your ", b.lim, " minutes of ", b.app, " today."), React.createElement("p", {
+    className: "small muted mt-xs"
+  }, "For a hard stop, set the same limit in your phone's Screen Time or Digital Wellbeing. The steps are on the Guard tab.")) : React.createElement("div", {
+    className: "mt"
+  }, React.createElement("label", {
+    className: "field-l",
+    htmlFor: "pause-intent"
+  }, "What will you do on ", b.app, "?"), React.createElement("input", {
+    id: "pause-intent",
+    className: "input",
+    value: intent,
+    maxLength: 80,
+    placeholder: "e.g. reply to one message",
+    onChange: e => setIntent(e.target.value)
+  }), React.createElement("div", {
+    className: "row gap wrap mt-s"
+  }, React.createElement("span", {
+    className: "small muted"
+  }, "Break length"), React.createElement("div", {
+    className: "seg"
+  }, opts.map(m => React.createElement("button", {
+    key: m,
+    className: mins === m ? "on" : "",
+    onClick: () => setMins(m)
+  }, m, " min")))), React.createElement("p", {
+    className: "small muted mt-xs"
+  }, left, " of ", b.lim, " min left today.")), React.createElement("button", {
+    className: "btn btn-ac btn-block mt",
+    onClick: onResist
+  }, "Never mind, back to work (+25 XP)"), ready && left > 0 && React.createElement("button", {
+    className: "btn btn-ghost btn-block mt-s",
+    disabled: intent.trim().length < 3,
+    onClick: () => onBreak(mins, intent.trim())
+  }, intent.trim().length < 3 ? "Write what you'll do to unlock a break" : `Start a ${mins}-minute break`));
+}
+// Step-by-step setup for the phone's own blocking, which can actually lock apps.
+function BlockingGuide({
+  best
+}) {
+  const [os, setOs] = useState(() => isAndroid() ? "android" : "iphone");
+  const when = best ? `your best window (${best})` : "your study hours";
+  const STEPS = {
+    iphone: [["Hard-block after a time limit", "Settings → Screen Time → App Limits → Add Limit. Choose your distracting apps, set the minutes to match your limits here, turn on Block at End of Limit, then tap Add."], ["Block apps during focus hours", `Settings → Screen Time → Downtime. Turn on Scheduled and set it to ${when}. Only the apps you allow will open.`], ["Make it stick", "In Screen Time, turn on Lock Screen Time Settings and ask a parent or friend to set the passcode, so you can't switch it off in a weak moment."]],
+    android: [["Hard-block after a time limit", "Settings → Digital Wellbeing & parental controls → Dashboard. Tap an app, then App timer, and set the minutes. When time runs out, the app is paused for the rest of the day."], ["Block apps during focus hours", `Settings → Digital Wellbeing & parental controls → Focus mode. Pick your distracting apps, then Set a schedule for ${when}.`], ["Can't find it?", "Names vary by phone (Samsung calls it Digital Wellbeing and parental controls). Search Settings for \"App timer\" or \"Focus mode\"."]]
+  };
+  return React.createElement("div", {
+    className: "card"
+  }, React.createElement("h3", {
+    className: "h3"
+  }, "Turn on real blocking"), React.createElement("p", {
+    className: "small muted"
+  }, "TimeForge runs in your browser, so it can't lock other apps. Your phone can, for free. Set it up once and it enforces the limits you choose here."), React.createElement("div", {
+    className: "seg mt-s"
+  }, [["iphone", "iPhone"], ["android", "Android"]].map(([k, l]) => React.createElement("button", {
+    key: k,
+    className: os === k ? "on" : "",
+    onClick: () => setOs(k)
+  }, l))), React.createElement("ol", {
+    className: "mt-s",
+    style: {
+      paddingLeft: 20,
+      margin: "10px 0 0"
+    }
+  }, STEPS[os].map(([h, d]) => React.createElement("li", {
+    key: h,
+    style: {
+      marginBottom: 10
+    }
+  }, React.createElement("b", null, h), React.createElement("div", {
+    className: "small muted"
+  }, d)))));
+}
 function App() {
   const [D, setD] = useState(BOOT.state);
   const Dref = useRef(D);
@@ -2945,6 +3171,10 @@ function App() {
   const [morning, setMorning] = useState(null);
   const [showLB, setShowLB] = useState(false);
   const [strike, setStrike] = useState(null);
+  const [pause, setPause] = useState(null);
+  const [deepMins, setDeepMins] = useState(50);
+  const [deepHard, setDeepHard] = useState(true);
+  const [calLead, setCalLead] = useState(10);
   const [custComp, setCustComp] = useState(false);
   const [custCompD, setCustCompD] = useState("");
   const [custTheme, setCustTheme] = useState(false);
@@ -3133,6 +3363,26 @@ function App() {
       }
     });
   }, [nowHM]);
+  const brk = D.guard.brk;
+  useEffect(() => {
+    if (!brk) return;
+    const done = () => {
+      up("guard", g => ({
+        ...g,
+        brk: null
+      }));
+      beep();
+      sysNotify("Break's over", `Time to close ${brk.app} and get back to it.`);
+      say(`Break's over. Time to close ${brk.app} and get back to it.`, "ac", 8000);
+    };
+    const ms = brk.until - Date.now();
+    if (ms <= 0) {
+      done();
+      return;
+    }
+    const id = setTimeout(done, ms);
+    return () => clearTimeout(id);
+  }, [brk && brk.until]);
   useEffect(() => {
     if (BOOT.summary && D.onboarded) say(`Welcome back. Yesterday: ${BOOT.summary.done} done, ${BOOT.summary.missed} missed. I logged it.`, "ac", 5000);
     BOOT.fresh.forEach((r, i) => setTimeout(() => say(`🧠 Learned: you keep skipping ${r.title} at ${pad(r.badHour)}:00. I moved it to ${pad(r.betterHour)}:00.`, "ac", 6500), 900 + i * 6800));
@@ -3663,7 +3913,7 @@ function App() {
     const pending = sorted.filter(t => !t.done && !t.skipped);
     return React.createElement("div", {
       className: "stack"
-    }, !D.flags.welcomeDone && React.createElement("div", {
+    }, breakBanner(), !D.flags.welcomeDone && React.createElement("div", {
       className: "card card-soft"
     }, React.createElement("div", {
       className: "row between"
@@ -3908,7 +4158,7 @@ function App() {
         title: "Delete",
         onClick: () => delTask(t.id)
       }, "🗑")));
-    }));
+    }), calendarCard());
   }
   function renderPlan() {
     const allAdded = ePlan.length > 0 && ePlan.every((_, i) => added[i]);
@@ -4287,31 +4537,171 @@ function App() {
       aiStatus: ai
     }));
   }
+  function resistUrge(app) {
+    up("guard", g => ({
+      ...g,
+      xp: (g.xp || 0) + 25,
+      blocks: g.blocks.map(x => x.app === app ? {
+        ...x,
+        resisted: (x.resisted || 0) + 1,
+        saved: (x.saved || 0) + Math.min(10, x.lim || 10)
+      } : x)
+    }));
+    setPause(null);
+    say(`You walked away from ${app}. +25 Guard XP.`, "ac", 4000);
+  }
+  function startBreak(app, min, intent) {
+    up("guard", g => ({
+      ...g,
+      brk: {
+        app,
+        min,
+        intent,
+        until: Date.now() + min * 60000
+      },
+      blocks: g.blocks.map(x => x.app === app ? {
+        ...x,
+        used: (x.used || 0) + min
+      } : x)
+    }));
+    setPause(null);
+    say(`${min}-minute ${app} break started. Come back when it's up.`, "ac", 4500);
+  }
+  function endDeep(min, completed) {
+    up("guard", g => {
+      const td = g.today || {};
+      return {
+        ...g,
+        xp: (g.xp || 0) + (completed ? 50 : 0),
+        today: {
+          ...td,
+          deepMin: (td.deepMin || 0) + min,
+          deepDone: (td.deepDone || 0) + (completed ? 1 : 0),
+          quit: (td.quit || 0) + (completed ? 0 : 1)
+        }
+      };
+    });
+    if (completed) say(`Deep Focus done: ${min} minutes protected. +50 Guard XP.`, "ac", 5000);
+  }
+  const upcoming = () => sorted.filter(t => !t.done && !t.skipped && /^\d\d:\d\d$/.test(t.scheduled || "") && toMin(t.scheduled) >= nowMin);
+  function exportCalendar() {
+    const list = upcoming();
+    if (!list.length) {
+      say("No upcoming tasks left today to add.", "warn", 4500);
+      return;
+    }
+    const ics = buildICS(list, D.day, calLead);
+    try {
+      if (isIOS()) {
+        // iPhone opens calendar files straight into "Add to Calendar".
+        window.location.href = "data:text/calendar;charset=utf-8," + encodeURIComponent(ics);
+      } else {
+        const url = URL.createObjectURL(new Blob([ics], {
+          type: "text/calendar"
+        }));
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "TimeForge-" + D.day + ".ics";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }
+      say(`Calendar file ready with ${plural(list.length, "task")}. Open it and tap Add; you'll get an alert ${calLead} min before each.`, "ac", 7000);
+    } catch (e) {
+      say("Couldn't make the calendar file here. Try the Google Calendar links instead.", "warn", 6000);
+    }
+  }
+  function calendarCard() {
+    const list = upcoming();
+    return React.createElement("div", {
+      className: "card"
+    }, React.createElement("h3", {
+      className: "h3"
+    }, "Reminders when TimeForge is closed"), React.createElement("p", {
+      className: "small muted"
+    }, "TimeForge can only alert you while it's open. Your phone's calendar can remind you any time, so add today's remaining tasks and it will ping you before each one."), React.createElement("div", {
+      className: "row gap wrap mt-s"
+    }, React.createElement("span", {
+      className: "small muted"
+    }, "Remind me"), React.createElement("div", {
+      className: "seg"
+    }, [5, 10, 15].map(m => React.createElement("button", {
+      key: m,
+      className: calLead === m ? "on" : "",
+      onClick: () => setCalLead(m)
+    }, m, " min"))), React.createElement("span", {
+      className: "small muted"
+    }, "before")), React.createElement("button", {
+      className: "btn btn-ac btn-block mt-s",
+      disabled: !list.length,
+      onClick: exportCalendar
+    }, list.length ? `Add ${plural(list.length, "task")} to my calendar` : "No upcoming tasks today"), list.length > 0 && React.createElement("details", {
+      className: "mt-s"
+    }, React.createElement("summary", {
+      className: "small muted",
+      style: {
+        cursor: "pointer"
+      }
+    }, "Use Google Calendar? Add them one at a time"), React.createElement("div", {
+      className: "stack mt-xs",
+      style: {
+        gap: 4
+      }
+    }, list.map(t => React.createElement("a", {
+      key: t.id,
+      className: "small ac-t",
+      href: gcalLink(t, D.day),
+      target: "_blank",
+      rel: "noopener"
+    }, "+ ", t.title, " at ", t.scheduled)))), React.createElement("p", {
+      className: "small muted mt-xs"
+    }, "Changed your plan? Delete the old events and add them again."));
+  }
+  function breakBanner() {
+    const b = D.guard.brk;
+    if (!b) return null;
+    const left = Math.max(1, Math.ceil((b.until - Date.now()) / 60000));
+    return React.createElement("div", {
+      className: "note row between gap wrap"
+    }, React.createElement("span", null, React.createElement("b", null, b.app, " break: ", left, " min left"), b.intent ? ` (${b.intent})` : ""), React.createElement("button", {
+      className: "btn btn-soft sm",
+      onClick: () => {
+        up("guard", g => ({
+          ...g,
+          brk: null
+        }));
+        say("Break ended early. Nice.", "ac", 3500);
+      }
+    }, "End break now"));
+  }
   function renderGuard() {
     const G = D.guard,
-      blocks = G.blocks;
+      blocks = G.blocks,
+      td = G.today || {};
     const setBlocks = fn => up("guard", g => ({
       ...g,
       blocks: fn(g.blocks)
     }));
-    const saved = blocks.reduce((s, b) => s + (b.saved || 0), 0);
+    const resisted = blocks.reduce((n, b) => n + (b.resisted || 0), 0);
+    const saved = blocks.reduce((n, b) => n + (b.saved || 0), 0);
     return React.createElement("div", {
       className: "stack"
-    }, React.createElement("div", {
+    }, breakBanner(), React.createElement("div", {
       className: "card card-soft"
     }, React.createElement("h2", {
       className: "h2"
     }, "Focus Guard"), React.createElement("p", {
       className: "muted"
-    }, "Pick the apps that steal your time. Each time you slip, log a strike. Three strikes locks the app for the rest of today and earns Guard XP for holding the line."), React.createElement("div", {
+    }, "Two tools: Deep Focus sessions you can't quit on a whim, and a 10-second waiting room before every break. For a hard lock on other apps, switch on your phone's own blocking below."), React.createElement("div", {
       className: "stats4 mt"
     }, React.createElement(Stat, {
-      v: blocks.filter(b => b.on).length,
-      l: "apps guarded"
+      v: resisted,
+      l: "urges resisted",
+      tone: "var(--ac)"
     }), React.createElement(Stat, {
-      v: blocks.filter(b => b.locked).length,
-      l: "locked today",
-      tone: "var(--bad)"
+      v: td.deepMin || 0,
+      l: "focus min today"
     }), React.createElement(Stat, {
       v: `${G.streak || 0}d`,
       l: "guard streak",
@@ -4321,6 +4711,90 @@ function App() {
       l: "guard XP",
       tone: "var(--ac)"
     }))), React.createElement("div", {
+      className: "card"
+    }, React.createElement("h3", {
+      className: "h3"
+    }, "Deep Focus"), React.createElement("p", {
+      className: "small muted"
+    }, "Pick a length. In Deep mode there's no pause and no exit button, only an emergency exit behind a 30-second waiting room."), React.createElement("div", {
+      className: "seg mt-s"
+    }, [25, 50, 90].map(m => React.createElement("button", {
+      key: m,
+      className: deepMins === m ? "on" : "",
+      onClick: () => setDeepMins(m)
+    }, m, " min"))), React.createElement("div", {
+      className: "row between setrow mt-s"
+    }, React.createElement("span", null, "Deep mode (no early exit)"), React.createElement(Toggle, {
+      on: deepHard,
+      label: "Deep mode",
+      onChange: v => setDeepHard(v)
+    })), React.createElement("button", {
+      className: "btn btn-ac btn-block mt-s",
+      onClick: () => setFocus({
+        task: null,
+        mins: deepMins,
+        deep: deepHard
+      })
+    }, `Start ${deepMins}-min ${deepHard ? "Deep Focus" : "focus session"}`), (td.deepDone || 0) > 0 && React.createElement("p", {
+      className: "small ac-t mt-xs"
+    }, plural(td.deepDone, "session"), " finished today")), React.createElement("div", {
+      className: "card"
+    }, React.createElement("h3", {
+      className: "h3"
+    }, "Before you open an app"), React.createElement("p", {
+      className: "small muted"
+    }, "Feel the pull? Tap the app here first. You get a 10-second breather, then either walk away and earn XP, or write what you'll do and take a short timed break. Breaks count against that app's daily limit.")), blocks.map(b => React.createElement("div", {
+      key: b.app,
+      className: "card guard" + (b.on && (b.used || 0) >= b.lim ? " locked" : "")
+    }, React.createElement("div", {
+      className: "row gap"
+    }, React.createElement("div", {
+      className: "avatar"
+    }, b.icon), React.createElement("div", {
+      className: "grow"
+    }, React.createElement("b", null, b.app), React.createElement("div", {
+      className: "small muted"
+    }, b.on ? `${b.used || 0} of ${b.lim} min used today` + (b.resisted ? `, ${plural(b.resisted, "urge")} resisted` : "") : "Not guarded")), React.createElement(Toggle, {
+      on: b.on,
+      label: `Guard ${b.app}`,
+      onChange: v => setBlocks(bs => bs.map(x => x.app === b.app ? {
+        ...x,
+        on: v
+      } : x))
+    })), b.on && React.createElement(React.Fragment, null, React.createElement("div", {
+      className: "bar mt-s"
+    }, React.createElement("i", {
+      style: {
+        width: Math.min(100, (b.used || 0) / b.lim * 100) + "%",
+        background: (b.used || 0) >= b.lim ? "var(--bad)" : undefined
+      }
+    })), React.createElement("div", {
+      className: "row gap wrap mt-s"
+    }, React.createElement("label", {
+      className: "small muted row gap-xs grow"
+    }, "Daily limit ", React.createElement("input", {
+      className: "input input-sm",
+      type: "number",
+      min: 5,
+      max: 180,
+      value: b.lim,
+      onChange: e => setBlocks(bs => bs.map(x => x.app === b.app ? {
+        ...x,
+        lim: clamp(+e.target.value || 5, 5, 180)
+      } : x))
+    }), " min"), React.createElement("button", {
+      className: "btn sm btn-soft",
+      disabled: !!G.brk,
+      onClick: () => setPause(b.app)
+    }, "I want to open it"))), b.saved > 0 && React.createElement("p", {
+      className: "small ac-t mt-xs"
+    }, b.saved, " min reclaimed from ", b.app, " today"))), saved > 0 && React.createElement("div", {
+      className: "card card-soft"
+    }, React.createElement("b", null, saved, " minutes reclaimed today"), React.createElement("p", {
+      className: "muted small"
+    }, "Keep that up for a year and it's ", Math.round(saved * 365 / 60), " hours back.")), React.createElement(BlockingGuide, {
+      best: peakText(A)
+    }), React.createElement("div", {
       className: "card"
     }, React.createElement("b", null, "Streak milestones"), React.createElement("div", {
       className: "miles"
@@ -4335,75 +4809,7 @@ function App() {
       }
     })), React.createElement("p", {
       className: "small muted mt-xs"
-    }, !G.streak ? "Lock one distraction today to start your streak." : G.streak < 21 ? `${21 - G.streak} more days until the habit is rewired.` : "Habit rewired. Elite focus.")), blocks.map(b => React.createElement("div", {
-      key: b.app,
-      className: "card guard" + (b.locked ? " locked" : "")
-    }, React.createElement("div", {
-      className: "row gap"
-    }, React.createElement("div", {
-      className: "avatar"
-    }, b.icon), React.createElement("div", {
-      className: "grow"
-    }, React.createElement("b", null, b.app, b.locked ? " 🔒" : ""), React.createElement("div", {
-      className: "small muted"
-    }, b.locked ? "Locked for today" : b.on ? `${b.lim} min limit, ${b.s} of 3 strikes` : "Not guarded")), React.createElement(Toggle, {
-      on: b.on,
-      label: `Guard ${b.app}`,
-      onChange: v => setBlocks(bs => bs.map(x => x.app === b.app ? {
-        ...x,
-        on: v,
-        s: 0,
-        locked: false
-      } : x))
-    })), b.on && !b.locked && React.createElement("div", {
-      className: "row gap wrap mt-s"
-    }, React.createElement("div", {
-      className: "strikes"
-    }, [0, 1, 2].map(j => React.createElement("span", {
-      key: j,
-      className: j < b.s ? "on s" + j : ""
-    }, j < b.s ? "✕" : ""))), React.createElement("span", {
-      className: "small muted grow nowrap"
-    }, b.s === 0 ? "Clean so far" : b.s === 1 ? "One slip. Stay sharp." : "Final warning"), React.createElement("label", {
-      className: "small muted row gap-xs"
-    }, "Limit ", React.createElement("input", {
-      className: "input input-sm",
-      type: "number",
-      min: 5,
-      max: 180,
-      value: b.lim,
-      onChange: e => setBlocks(bs => bs.map(x => x.app === b.app ? {
-        ...x,
-        lim: clamp(+e.target.value || 5, 5, 180)
-      } : x))
-    }), " min"), React.createElement("button", {
-      className: "btn sm " + (b.s >= 2 ? "btn-bad" : "btn-soft"),
-      onClick: () => {
-        const ns = b.s + 1;
-        up("guard", g => ({
-          ...g,
-          blocks: g.blocks.map(x => x.app === b.app ? {
-            ...x,
-            s: ns,
-            locked: ns >= 3,
-            saved: (x.saved || 0) + x.lim
-          } : x),
-          streak: ns >= 3 ? (g.streak || 0) + 1 : g.streak,
-          xp: ns >= 3 ? (g.xp || 0) + 100 : g.xp
-        }));
-        if (ns >= 3) say(`${b.app} locked for today. +100 Guard XP.`);else setStrike({
-          app: b.app,
-          s: ns,
-          lim: b.lim
-        });
-      }
-    }, b.s >= 2 ? "Lock it" : "Log a strike")), b.saved > 0 && React.createElement("p", {
-      className: "small ac-t mt-xs"
-    }, b.saved, " min reclaimed from ", b.app, " today"))), saved > 0 && React.createElement("div", {
-      className: "card card-soft"
-    }, React.createElement("b", null, saved, " minutes reclaimed today"), React.createElement("p", {
-      className: "muted small"
-    }, "Keep that up for a year and it's ", Math.round(saved * 365 / 60), " hours back.")));
+    }, !G.streak ? "Resist one urge or finish a Deep Focus session today, without going over a limit, to start your streak." : G.streak < 21 ? `${21 - G.streak} more days until the habit is rewired.` : "Habit rewired. Elite focus.")));
   }
   function renderSettings() {
     const PF = [["goal", "Working toward"], ["priorities", "Priorities"], ["challenge", "Biggest hurdle"], ["schedule", "Sharpest time"], ["dailyTasks", "Daily routine"], ["timeline", "Pace"], ["context", "About you"]];
@@ -4615,7 +5021,7 @@ function App() {
       })
     }))), "Notification" in window && React.createElement("div", {
       className: "row between setrow"
-    }, React.createElement("span", null, "Task reminders from your browser"), React.createElement("button", {
+    }, React.createElement("span", null, "Alerts while TimeForge is open"), React.createElement("button", {
       className: "btn btn-soft sm",
       onClick: () => {
         try {
@@ -4757,6 +5163,9 @@ function App() {
   }), focus && React.createElement(FocusScreen, {
     task: focus.task ? D.tasks.find(t => t.id === focus.task.id) || focus.task : null,
     name: S.name,
+    mins: focus.mins,
+    deep: !!focus.deep,
+    onDeepEnd: endDeep,
     onExit: () => setFocus(null),
     onComplete: id => {
       completeTask(id);
@@ -5056,6 +5465,22 @@ function App() {
   }, u.t, " tasks, ", u.s, "-day streak")), React.createElement("b", {
     className: "ac-t"
   }, u.xp.toLocaleString(), " XP"))))), React.createElement(Modal, {
+    open: !!pause,
+    onClose: () => setPause(null),
+    width: 440,
+    label: "Pause before opening an app"
+  }, pause && React.createElement(PauseFlow, {
+    key: pause,
+    b: D.guard.blocks.find(x => x.app === pause) || {
+      app: pause,
+      icon: "📱",
+      lim: 0,
+      used: 0
+    },
+    nextTask: sorted.find(t => !t.done && !t.skipped && toMin(t.scheduled) >= nowMin),
+    onResist: () => resistUrge(pause),
+    onBreak: (m, i) => startBreak(pause, m, i)
+  })), React.createElement(Modal, {
     open: !!strike,
     onClose: () => setStrike(null),
     width: 420,
