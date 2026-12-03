@@ -1,6 +1,6 @@
 // Lets TimeForge open without internet and install to a home screen.
 // After you change index.html, change VERSION below (tf-site-v3, v4...) so phones get the new copy.
-const VERSION = "tf-site-v3";
+const VERSION = "tf-site-v5";
 const CORE = ["./", "index.html", "manifest.webmanifest", "privacy.html",
   "icon-192.png", "icon-512.png", "apple-touch-icon.png"];
 // React and the fonts live on other servers. Save them during install, because the page

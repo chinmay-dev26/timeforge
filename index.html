@@ -96,6 +96,13 @@ b{font-weight:700}
 .small{font-size:13px}
 .ta-r{text-align:right}
 .nowrap{white-space:nowrap}
+.goal-eta{font-family:var(--font-d);font-size:20px;font-weight:700;line-height:1.25}
+.ob-chat .chip{padding:9px 14px;font-size:14px;cursor:pointer}
+.ob-chat .chat-input{max-height:55vh;overflow-y:auto}
+.ob-chat .opt-list{margin:4px 0 12px}
+.cal-card summary{list-style:none;cursor:pointer}
+.cal-card summary::-webkit-details-marker{display:none}
+.cal-card[open] .cal-open{display:none}
 .muted{color:var(--m)}
 .ac-t{color:var(--ac)}
 .danger{color:var(--bad)!important}
@@ -1252,7 +1259,8 @@ function freshState() {
     settings: {
       ...DEF_SETTINGS
     },
-    tasks: defaultTasks(),
+    tasks: [],
+    goal: null,
     events: [],
     learned: [],
     rulesOff: {},
@@ -1282,7 +1290,7 @@ function freshState() {
       welcomeDone: false,
       morningDate: "",
       demo: false,
-      defaultTasks: true
+      defaultTasks: false
     }
   };
 }
@@ -1330,6 +1338,18 @@ function mergeState(s) {
   ["rulesOff", "habitLog"].forEach(k => {
     if (!out[k] || typeof out[k] !== "object") out[k] = {};
   });
+  if (!out.goal || typeof out.goal !== "object" || !out.goal.title) out.goal = null;
+  // Older versions pre-filled five sample tasks. Remove any that were never touched.
+  if (out.flags.defaultTasks) {
+    const samp = defaultTasks();
+    out.tasks = out.tasks.filter(t => t && (t.done || t.skipped || !samp.some(d => d.title === t.title && d.scheduled === t.scheduled)));
+    out.flags.defaultTasks = false;
+  }
+  // Older history has no minutes on it; fill them in from the matching task where possible.
+  out.events = out.events.map(e => e && e.dur == null ? {
+    ...e,
+    dur: (out.tasks.find(t => t && (t.id === e.taskId || t.title === e.title)) || {}).duration || 0
+  } : e);
   out.tasks = out.tasks.filter(t => t && t.id && t.title).map(t => ({
     skipped: false,
     done: false,
@@ -1364,6 +1384,8 @@ function mkEvent(t, action, date, extra) {
     cat: t.category || "other",
     sched: t.scheduled,
     hour: hourOf(t.scheduled),
+    dur: t.duration || 0,
+    goal: !!t.goal,
     action,
     date,
     ts: Date.now(),
@@ -1586,6 +1608,7 @@ function rollover(s) {
   let done = 0,
     missed = 0;
   s.tasks.forEach(k => {
+    if (k.startDay && k.startDay > prev) return; // planned for a later day, so not missed
     if (k.done) done++;else if (!k.skipped) {
       missed++;
       events.push({
@@ -1658,13 +1681,13 @@ function patternsText(A, rules) {
   if (weak.length) parts.push(`Often skipped categories: ${weak.join(", ")}.`);
   return parts.join(" ");
 }
-function buildContext(S, A, rules, tasks) {
+function buildContext(S, A, rules, tasks, goalLine) {
   const P = S.profile || {};
   const comp = COMPANIONS.find(c => c.id === S.companionType) || COMPANIONS[0];
   const name = S.companionName || comp.n;
   const pers = S.companionType === "custom" && S.customPersonality ? S.customPersonality : `${comp.n}: ${comp.d}`;
   const L = v => arr(v).join(", ") || "not set";
-  return [`You are ${name}, the user's AI life companion inside TimeForge, a productivity app with a behavioral AI that learns from what the user actually finishes and skips.`, `Your personality: ${pers}.`, `User: ${S.name || "friend"}. Goals: ${L(P.goal)}. Priorities: ${L(P.priorities)}. Biggest productivity killer: ${P.challenge || "not set"}. Sharpest time: ${P.schedule || "not set"}. Daily routine: ${P.dailyTasks || "not set"}. Pace: ${P.timeline || "not set"}. About them: ${P.context || "not set"}.`, patternsText(A, rules), `Today's tasks: ${tasks.length ? tasks.map(t => `${t.scheduled} ${t.title} (${t.done ? "done" : t.skipped ? "skipped" : "pending"})`).join("; ") : "none yet"}.`, `Speak as ${name}. Be specific to this person, warm but direct, no markdown headings or bullet symbols.`].join("\n");
+  return [`You are ${name}, the user's AI life companion inside TimeForge, a productivity app with a behavioral AI that learns from what the user actually finishes and skips.`, `Your personality: ${pers}.`, `User: ${S.name || "friend"}. Goals: ${L(P.goal)}. Priorities: ${L(P.priorities)}. Biggest productivity killer: ${P.challenge || "not set"}. Sharpest time: ${P.schedule || "not set"}. Daily routine: ${P.dailyTasks || "not set"}. Pace: ${P.timeline || "not set"}. About them: ${P.context || "not set"}.`, patternsText(A, rules), `Today's tasks: ${tasks.length ? tasks.map(t => `${t.scheduled} ${t.title} (${t.done ? "done" : t.skipped ? "skipped" : "pending"})`).join("; ") : "none yet"}.`, goalLine || "No measurable goal set yet.", `Speak as ${name}. Be specific to this person, warm but direct, no markdown headings or bullet symbols.`].join("\n");
 }
 const AI = {
   _p: null,
@@ -1718,7 +1741,7 @@ const AI = {
 function peakText(A) {
   return A.peak ? `${pad(A.peak.start)}:00–${pad(A.peak.end)}:00` : "";
 }
-function offlinePlan(S, A, rules) {
+function offlinePlan(S, A, rules, goal, lean) {
   const P = S.profile || {};
   const now = new Date();
   let start = Math.ceil((now.getHours() * 60 + now.getMinutes() + 10) / 30) * 30,
@@ -1737,9 +1760,24 @@ function offlinePlan(S, A, rules) {
       pool.push(b);
     }
   };
-  arr(P.goal).forEach(g => push(GOAL_BLOCKS[g]));
+  const gl = goal && goal.title ? goal : null;
+  const goalBlock = base => ({
+    ...(base || {
+      desc: "One focused session on your goal.",
+      energy: "high",
+      cat: "focus"
+    }),
+    task: gl.title.slice(0, 60),
+    dur: clamp(gl.minPerDay || (base ? base.dur : 60), 15, 180),
+    why: "This is the work that moves your finish date.",
+    goal: true
+  });
+  arr(P.goal).forEach((g, gi) => {
+    if (GOAL_BLOCKS[g]) push(gl && gi === 0 ? goalBlock(GOAL_BLOCKS[g]) : GOAL_BLOCKS[g]);
+  });
+  if (gl && !pool.some(b => b.goal)) push(goalBlock(null));
   arr(P.priorities).forEach(p => push(PRI_BLOCKS[p]));
-  if (pool.length < 4) {
+  if (!lean && pool.length < 4) {
     push(PRI_BLOCKS["Deep work"]);
     push(PRI_BLOCKS["Study & learning"]);
     push(PRI_BLOCKS["Health & exercise"]);
@@ -1758,11 +1796,13 @@ function offlinePlan(S, A, rules) {
     desc: b.desc,
     why: b.why,
     energy: b.energy,
-    category: b.cat
+    category: b.cat,
+    goal: !!b.goal
   });
   const blocks = [];
   let t = start;
   const pk = peakH * 60;
+  if (lean && pk > t) t = pk; // starter plan: goal work goes straight to the sharpest hour
   if (pk > t && pk - t <= 240) {
     const i = main.findIndex(b => b.energy !== "high");
     if (i >= 0 && pk - t >= main[i].dur + 15) {
@@ -1772,7 +1812,7 @@ function offlinePlan(S, A, rules) {
     t = pk;
   }
   main.forEach(b => {
-    if (t + b.dur > 22 * 60 + 30) return;
+    if (t + b.dur > (lean ? 23 * 60 + 45 : 22 * 60 + 30)) return;
     blocks.push(mk(b, t));
     t = Math.ceil((t + b.dur + 15) / 15) * 15;
   });
@@ -1796,6 +1836,7 @@ function offlinePlan(S, A, rules) {
   if (!strengths.length) strengths.push(arr(P.goal).length ? `A clear goal: ${arr(P.goal)[0].toLowerCase()}` : "You showed up and planned your day", "Honest about what gets in your way");
   if (!improve.length) improve.push(P.challenge ? `Guard against ${P.challenge.toLowerCase()}` : "Protect your first block from distractions", "Finish or skip every task so I can learn your patterns");
   return {
+    tomorrow,
     greeting: tomorrow ? `It's late, ${name}. Here's a clean plan for tomorrow.` : `Here's your day, ${name}, built around when you actually get things done.`,
     focus: big ? `${big.task}. Treat it like a meeting you can't miss.` : "Pick one thing and finish it.",
     blocks,
@@ -1806,6 +1847,270 @@ function offlinePlan(S, A, rules) {
       summary: A.total ? `I built this from ${A.total} tasks you've finished or skipped. Hard work sits where you're strongest and nothing goes where you keep skipping it.` : "This plan is built from your goals and energy. As you finish and skip tasks, I'll learn exactly when you work best and adjust."
     }
   };
+}
+// ===================== Goal forecast =====================
+const GOAL_HOURS = {
+  "Launch a business": 120,
+  "Get better grades": 60,
+  "Build a skill": 100,
+  "Get healthier": 60,
+  "Make more money": 80,
+  "Be more disciplined": 30,
+  "Find my purpose": 30
+};
+function matchGoalCat(text) {
+  const m = norm(text);
+  const exact = OB[0].opts.find(o => norm(o) === m);
+  if (exact) return exact;
+  if (/business|startup|start up|launch|\bapp\b|company|customer|product|deca|sell|store|brand/.test(m)) return "Launch a business";
+  if (/grade|gpa|exam|test|school|class|study|\bsat\b|\bact\b|\bap\b|homework|college|chem|math|physics|bio|essay|finals/.test(m)) return "Get better grades";
+  if (/\bfit|health|gym|weight|\brun|muscle|sleep|diet|marathon|sport|varsity|workout/.test(m)) return "Get healthier";
+  if (/money|earn|\bsave|income|\bjob\b|invest/.test(m)) return "Make more money";
+  if (/disciplin|habit|consisten|procrastinat|routine/.test(m)) return "Be more disciplined";
+  if (/purpose|meaning|direction/.test(m)) return "Find my purpose";
+  return "Build a skill";
+}
+const daysBetween = (a, b) => Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 86400000);
+function fmtDate(ds) {
+  if (!ds) return "";
+  const d = new Date(ds + "T00:00:00");
+  const o = {
+    month: "short",
+    day: "numeric"
+  };
+  if (d.getFullYear() !== new Date().getFullYear()) o.year = "numeric";
+  try {
+    return d.toLocaleDateString("en-US", o);
+  } catch (e) {
+    return ds;
+  }
+}
+/*
+  How the finish date is worked out:
+    remaining minutes = goal size - (work done before tracking + goal minutes logged here)
+    pace              = average goal minutes per calendar day (days off count as zero)
+    finish date       = today + remaining / pace
+  With under 3 days of history the pace is the user's own plan, scaled by how much of their
+  plan they really finish. From 3 to 14 days it is a blend that leans further on real data
+  each day. After 14 days it is the real pace alone. The range comes from how much the daily
+  minutes vary (standard error of the mean), never less than 10% either side.
+*/
+function forecastGoal(goal, events, A, today) {
+  if (!goal || !(goal.totalH > 0)) return null;
+  const totalMin = goal.totalH * 60;
+  const since = goal.createdAt || today;
+  const byDay = {};
+  let logged = 0;
+  (events || []).forEach(e => {
+    if (e.action === "done" && e.goal && e.date >= since) {
+      const m = e.dur || 0;
+      byDay[e.date] = (byDay[e.date] || 0) + m;
+      logged += m;
+    }
+  });
+  const doneMin = Math.min(totalMin, (goal.baseMin || 0) + logged);
+  const remaining = Math.max(0, totalMin - doneMin);
+  const follow = A && A.total >= 10 ? clamp(A.rate, 0.3, 1) : 1;
+  const planned = (goal.minPerDay || 0) * clamp(goal.daysPerWeek || 7, 1, 7) / 7;
+  const plannedEff = planned * follow;
+  const win = Math.min(28, Math.max(0, daysBetween(since, today)));
+  const daily = [];
+  for (let i = win; i >= 1; i--) daily.push(byDay[addDays(today, -i)] || 0);
+  if (byDay[today]) daily.push(byDay[today]);
+  const n = daily.length;
+  const mean = n ? daily.reduce((a, b) => a + b, 0) / n : 0;
+  const sd = n > 1 ? Math.sqrt(daily.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1)) : 0;
+  const w = Math.min(1, n / 14);
+  let pace, basis;
+  if (n < 3) {
+    pace = plannedEff;
+    basis = "plan";
+  } else {
+    pace = w * mean + (1 - w) * plannedEff;
+    basis = w >= 1 ? "actual" : "blend";
+  }
+  const spread = basis === "plan" ? pace * 0.25 : Math.max(sd / Math.sqrt(n), pace * 0.1);
+  const eta = pc => {
+    if (remaining <= 0) return today;
+    if (!(pc > 0)) return null;
+    const d = Math.ceil(remaining / pc);
+    return d > 3650 ? null : addDays(today, d);
+  };
+  const out = {
+    totalMin,
+    doneMin,
+    remaining,
+    logged,
+    pct: totalMin ? doneMin / totalMin * 100 : 0,
+    pace,
+    planned,
+    plannedEff,
+    follow,
+    mean,
+    n,
+    basis,
+    done: remaining <= 0,
+    eta: eta(pace),
+    early: eta(pace + spread),
+    late: eta(Math.max(pace - spread, pace * 0.5))
+  };
+  if (n >= 14) {
+    const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
+    out.trend = avg(daily.slice(-7)) - avg(daily.slice(-14, -7));
+  }
+  if (goal.target) {
+    const left = daysBetween(today, goal.target);
+    out.daysLeft = left;
+    out.need = left > 0 ? remaining / left : null;
+    out.gap = out.eta ? daysBetween(goal.target, out.eta) : null;
+  }
+  out.status = out.done ? "done" : !out.eta ? "stalled" : !goal.target ? "open" : out.gap <= 0 ? "on" : out.gap <= 7 ? "close" : "behind";
+  return out;
+}
+function forecastBasis(goal, f) {
+  if (!f) return "";
+  if (f.basis === "plan") return `Based on your plan of ${goal.minPerDay} min a day, ${plural(goal.daysPerWeek || 7, "day")} a week` + (f.follow < 1 ? `, scaled to the ${Math.round(f.follow * 100)}% of planned tasks you actually finish.` : ". It switches to your real pace after 3 days of goal work.");
+  if (f.basis === "blend") return `Based on your real pace over the last ${plural(f.n, "day")} (${Math.round(f.mean)} min a day), blended with your plan until there are two weeks of data.`;
+  return `Based on your real pace over the last ${f.n} days: ${Math.round(f.mean)} min a day, days off included.`;
+}
+function goalSentence(goal, f) {
+  if (!goal || !f) return "";
+  const hrs = Math.round(f.remaining / 6) / 10;
+  if (f.done) return `You've finished the work you set for "${goal.title}". Set the next goal when you're ready.`;
+  if (f.status === "stalled") return `There's no finish date for "${goal.title}" yet, because no goal work is planned or logged. Mark the tasks that move it forward as "counts toward my goal" and I'll work out your pace.`;
+  let t = `At about ${Math.round(f.pace)} min a day, you're on pace to finish "${goal.title}" around ${fmtDate(f.eta)}, most likely between ${fmtDate(f.early)} and ${fmtDate(f.late)}. You're ${Math.round(f.pct)}% of the way with about ${hrs} hours to go.`;
+  if (goal.target && f.gap != null) t += f.gap <= 0 ? ` That's ${f.gap === 0 ? "right on" : plural(-f.gap, "day") + " ahead of"} your ${fmtDate(goal.target)} target.` : ` That's ${plural(f.gap, "day")} after your ${fmtDate(goal.target)} target.${f.need ? ` To hit it you'd need about ${Math.ceil(f.need)} min a day.` : ""}`;
+  return t;
+}
+// ===================== Progress reports =====================
+function periodStats(events, hist, from, to) {
+  let done = 0,
+    skip = 0,
+    min = 0,
+    goalMin = 0;
+  const hours = {},
+    active = {};
+  (events || []).forEach(e => {
+    if (e.date < from || e.date > to) return;
+    if (e.action === "done") {
+      done++;
+      min += e.dur || 0;
+      if (e.goal) goalMin += e.dur || 0;
+      hours[e.hour] = (hours[e.hour] || 0) + 1;
+      active[e.date] = 1;
+    } else if (e.action === "skip") skip++;
+  });
+  let resisted = 0,
+    deepMin = 0;
+  (hist || []).forEach(h => {
+    if (h.day >= from && h.day <= to) {
+      resisted += h.resisted || 0;
+      deepMin += h.deepMin || 0;
+    }
+  });
+  const bh = Object.keys(hours).sort((a, b) => hours[b] - hours[a])[0];
+  return {
+    done,
+    skip,
+    total: done + skip,
+    rate: done + skip ? done / (done + skip) : 0,
+    min,
+    goalMin,
+    activeDays: Object.keys(active).length,
+    bestHour: bh != null ? +bh : null,
+    resisted,
+    deepMin
+  };
+}
+function periodReport(events, guard, days, today) {
+  const hist = (guard.hist || []).concat([{
+    day: today,
+    resisted: guard.blocks.reduce((n, b) => n + (b.resisted || 0), 0),
+    deepMin: (guard.today || {}).deepMin || 0
+  }]);
+  return {
+    days,
+    from: addDays(today, -(days - 1)),
+    to: today,
+    cur: periodStats(events, hist, addDays(today, -(days - 1)), today),
+    prev: periodStats(events, hist, addDays(today, -(2 * days - 1)), addDays(today, -days))
+  };
+}
+function reportText(r, name, goal, f) {
+  const c = r.cur,
+    p = r.prev,
+    label = r.days === 7 ? "week" : "month";
+  if (!c.total) return `Nothing logged this ${label} yet. Finish or skip a task and your report starts filling in.`;
+  const parts = [`${name ? name + ", this" : "This"} ${label} you finished ${plural(c.done, "task")} out of ${c.total} (${Math.round(c.rate * 100)}%)`];
+  if (p.total) {
+    const d = Math.round((c.rate - p.rate) * 100);
+    parts[0] += d === 0 ? `, the same rate as last ${label}` : `, ${Math.abs(d)} points ${d > 0 ? "up from" : "down from"} last ${label}`;
+  }
+  parts[0] += ".";
+  if (c.min) parts.push(`That's ${fmtDur(c.min)} of planned work done across ${plural(c.activeDays, "active day")}.`);
+  if (c.bestHour != null) parts.push(`Your strongest hour was ${pad(c.bestHour)}:00.`);
+  if (c.resisted || c.deepMin) parts.push(`Guard: ${plural(c.resisted, "urge")} resisted, ${fmtDur(c.deepMin)} of Deep Focus.`);
+  if (goal && f) parts.push(c.goalMin ? `${fmtDur(c.goalMin)} went to "${goal.title}".` : `No time logged on "${goal.title}" this ${label}.`);
+  return parts.join(" ");
+}
+function buildCSV(events) {
+  const q = v => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+  const rows = [["date", "scheduled", "task", "category", "result", "minutes", "counts_toward_goal"].join(",")];
+  (events || []).slice().sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : (a.sched || "") < (b.sched || "") ? -1 : 1).forEach(e => {
+    rows.push([e.date, e.sched || "", q(e.title), q(e.cat), e.action === "done" ? "finished" : e.missed ? "missed" : "skipped", e.dur || 0, e.goal ? "yes" : "no"].join(","));
+  });
+  return rows.join("\r\n") + "\r\n";
+}
+const isIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+const isAndroid = () => /Android/i.test(navigator.userAgent);
+// Hands a file to the person: the share sheet on iPhone (home-screen apps can't download), a download elsewhere.
+async function saveFile(name, type, text) {
+  if (isIOS()) {
+    try {
+      const f = new File([text], name, {
+        type
+      });
+      if (navigator.canShare && navigator.canShare({
+        files: [f]
+      })) {
+        await navigator.share({
+          files: [f],
+          title: name
+        });
+        return "shared";
+      }
+    } catch (e) {
+      if (e && e.name === "AbortError") return "cancelled";
+    }
+  }
+  const url = URL.createObjectURL(new Blob([text], {
+    type
+  }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return "downloaded";
+}
+function blockTask(b, i, startDay) {
+  const t = {
+    id: uid() + i,
+    title: b.task,
+    scheduled: b.time,
+    duration: b.duration,
+    energy: b.energy,
+    category: b.category,
+    done: false,
+    skipped: false,
+    color: catColor(b.category),
+    aiReason: b.adjusted ? `${b.adjusted}. ${b.why}` : b.why,
+    goal: !!b.goal
+  };
+  if (startDay) t.startDay = startDay;
+  return t;
 }
 function BoltMark() {
   return React.createElement("svg", {
@@ -1853,7 +2158,8 @@ function offlineChat(msg, {
   S,
   A,
   rules,
-  tasks
+  tasks,
+  goalText
 }) {
   const m = msg.toLowerCase(),
     name = S.name || "friend";
@@ -1877,6 +2183,7 @@ function offlineChat(msg, {
     return short ? `Perfect window for ${short.title} (${short.duration} min). Hit Focus on it in Tasks and knock it out now.` : `Use it for a 25-minute focus sprint on ${next ? next.title : "your top goal"}, then take five off.`;
   }
   if (/plan|schedule|day|today/.test(m)) return `Here's how I'd run today, ${name}: ${next ? `${late ? `catch up on ${next.title} (planned for ${next.scheduled})` : `start with ${next.title} at ${next.scheduled}`}` : "open the Plan tab and tap Build my day"}${A.peak ? `, and keep your hardest work inside ${peakText(A)}, where you finish ${Math.round(A.peak.rate * 100)}% of what you start` : ""}.${pending.length > 1 ? ` After that: ${pending.slice(1, 3).map(t => t.title).join(" and ")}.` : ""}`;
+  if (goalText && /goal|on track|finish|deadline|how long|when (will|do|can)|forecast|\beta\b|pace/.test(m)) return goalText;
   if (/goal/.test(m)) return goal ? `Your main goal is to ${goal.toLowerCase()}. The fastest way there is one protected block a day that moves it forward.${next ? ` Right now, that's ${next.title}.` : ""}` : "You haven't set a goal yet. Add one in Settings and I'll plan around it.";
   if (/\b(hi|hey|hello|yo|sup|hii+)\b/.test(m)) return `Hey ${name}! ${next ? `Next up is ${next.title} at ${next.scheduled}.` : "Your list is clear right now."} What do you want to work on?`;
   return `Got it. Here's my take: pick the smallest next step and do it now${next ? `. If you're not sure what that is, it's ${next.title}` : ""}. Tell me what's actually in the way and I'll help you break it down.`;
@@ -1944,6 +2251,15 @@ function buildDemo(d, nameIn) {
   const today = todayStr(),
     ev = [];
   let seq = 0;
+  const DUR = {
+    "Deep work session": 90,
+    "Exercise": 45,
+    "Review notes": 30,
+    "Homework": 60,
+    "Read 20 pages": 20,
+    "Plan tomorrow": 15,
+    "Morning journal": 15
+  };
   const add = (ago, title, cat, sched, action, late) => {
     const date = addDays(today, -ago);
     ev.push({
@@ -1956,7 +2272,9 @@ function buildDemo(d, nameIn) {
       action,
       date,
       ts: new Date(date + "T" + sched + ":00").getTime(),
-      late: late || 0
+      late: late || 0,
+      dur: DUR[title] || 30,
+      goal: title === "Deep work session"
     });
   };
   for (let k = 14; k >= 1; k--) {
@@ -1982,7 +2300,9 @@ function buildDemo(d, nameIn) {
     skipped: false,
     ...(extra || {})
   });
-  const tasks = [T("Morning journal", "06:30", 15, "low", "personal", "#06b6d4", "Two minutes of writing sets the tone for the day."), T("Deep work session", "09:00", 90, "high", "focus", "#00e676", "Your best window: you finish 93% of tasks between 9 and 11."), T("Read 20 pages", "14:00", 20, "low", "reading", "#84cc16", "Moved from 21:30. You skipped it 5 times there and finish it more often around 14:00.", {
+  const tasks = [T("Morning journal", "06:30", 15, "low", "personal", "#06b6d4", "Two minutes of writing sets the tone for the day."), T("Deep work session", "09:00", 90, "high", "focus", "#00e676", "Your best window: you finish 93% of tasks between 9 and 11.", {
+    goal: true
+  }), T("Read 20 pages", "14:00", 20, "low", "reading", "#84cc16", "Moved from 21:30. You skipped it 5 times there and finish it more often around 14:00.", {
     moved: {
       from: "21:30",
       skips: 5
@@ -2043,6 +2363,16 @@ function buildDemo(d, nameIn) {
     stats: {
       xp: doneCount * 50,
       totalDone: doneCount
+    },
+    goal: {
+      title: "Launch my app",
+      cat: "Launch a business",
+      totalH: 60,
+      baseMin: 600,
+      minPerDay: 90,
+      daysPerWeek: 6,
+      target: addDays(today, 30),
+      createdAt: addDays(today, -14)
     },
     guard: {
       ...d.guard,
@@ -2254,47 +2584,342 @@ function BlockInsight({
     className: "muted small"
   }, text));
 }
+// ===================== Meeting the companion =====================
+const OB_STYLE = {
+  partner: "Partner it is. We'll work this out side by side.",
+  coach: "Coach mode. I'll push you, and I won't take excuses.",
+  friend: "Friend mode! I'm going to celebrate everything you finish.",
+  mentor: "Mentor mode. We'll think long-term and work backwards from there."
+};
+const OB_REACT = {
+  "Launch a business": "Building something real. I like it.",
+  "Get better grades": "Good. Grades come down to a few focused hours in the right places.",
+  "Build a skill": "Skills are built in small sessions, repeated. That's my specialty.",
+  "Get healthier": "That one pays you back every single day.",
+  "Make more money": "Clear and measurable. Good.",
+  "Be more disciplined": "Discipline is a system, and I'm good at systems.",
+  "Find my purpose": "Big one. We'll find it by doing, a little every day."
+};
+function obGoal(a, today) {
+  if (!a.goal) return null;
+  const cat = matchGoalCat(a.goal);
+  const totalH = a.size || GOAL_HOURS[cat] || 50;
+  return {
+    title: String(a.goal).slice(0, 60),
+    cat,
+    totalH,
+    baseMin: Math.round(totalH * 60 * (a.stage || 0)),
+    minPerDay: a.mins || 30,
+    daysPerWeek: a.dpw || 5,
+    target: a.target || "",
+    createdAt: today
+  };
+}
+const obNum = (lo, hi) => v => {
+  const n = parseFloat(String(v).replace(",", "."));
+  return n >= lo && n <= hi ? Math.round(n * 10) / 10 : null;
+};
+// The conversation, in order. Each step: what the companion says, quick replies, and an optional typed answer.
+const OBQ = [{
+  id: "companion",
+  ask: (a, c) => `Hey ${c.name}! I'm your TimeForge companion. I learn when you actually get things done, then build your days around it.\n\nFirst, how should I talk to you?`,
+  chips: () => COMPANIONS.filter(x => x.id !== "custom").map(x => ({
+    label: `${x.e} ${x.n}`,
+    hint: x.d,
+    value: x.id
+  }))
+}, {
+  id: "compName",
+  ask: (a, c) => `${OB_STYLE[a.companion] || OB_STYLE.partner}\n\nWant to give me a name?`,
+  chips: (a, c) => [{
+    label: `Keep "${c.comp.n}"`,
+    value: ""
+  }],
+  text: {
+    ph: "e.g. Nova, Aria, Drago",
+    parse: v => v.trim().slice(0, 24) || null
+  }
+}, {
+  id: "goal",
+  ask: (a, c) => `${a.compName ? `${a.compName}. I like it.` : "No problem."}\n\nNow the important part, ${c.name}: what's the one goal you most want to reach right now? Use your own words.`,
+  chips: () => OB[0].opts.map(o => ({
+    label: o,
+    value: o
+  })),
+  text: {
+    ph: "e.g. Get an A in chemistry",
+    parse: v => v.trim().length >= 3 ? v.trim().slice(0, 60) : null
+  },
+  skip: ""
+}, {
+  id: "stage",
+  when: a => !!a.goal,
+  ask: a => `"${a.goal}". ${OB_REACT[matchGoalCat(a.goal)] || "That's worth chasing."}\n\nWhere are you with it right now?`,
+  chips: () => [["Just starting", 0], ["Made some progress", 0.25], ["About halfway", 0.5], ["Almost there", 0.8]].map(([label, value]) => ({
+    label,
+    value
+  })),
+  skip: 0
+}, {
+  id: "size",
+  when: a => !!a.goal,
+  ask: () => "How big is it from start to finish? Your best guess at hours of real work is fine. You can change it later.",
+  chips: a => [10, 25, 50, 100, 250].map(h => ({
+    label: `About ${h} hours`,
+    value: h
+  })).concat([{
+    label: "Not sure",
+    value: GOAL_HOURS[matchGoalCat(a.goal)] || 50
+  }]),
+  text: {
+    ph: "or type hours, e.g. 40",
+    kind: "number",
+    parse: obNum(1, 5000),
+    show: v => `About ${v} hours`
+  }
+}, {
+  id: "target",
+  when: a => !!a.goal,
+  ask: a => `Okay, about ${a.size} hours in total. Is there a date you want it done by?`,
+  chips: (a, c) => [["In 2 weeks", 14], ["In a month", 30], ["In 3 months", 91], ["In 6 months", 182]].map(([label, d]) => ({
+    label,
+    value: addDays(c.today, d)
+  })).concat([{
+    label: "No deadline",
+    value: ""
+  }]),
+  text: {
+    kind: "date",
+    parse: v => /^\d{4}-\d{2}-\d{2}$/.test(v) && v > todayStr() ? v : null,
+    show: v => `By ${fmtDate(v)}`
+  }
+}, {
+  id: "mins",
+  when: a => !!a.goal,
+  ask: () => "On the days you work on it, how much time can you realistically give it? Be honest, not ambitious.",
+  chips: () => [[15, "15 min"], [30, "30 min"], [45, "45 min"], [60, "1 hour"], [90, "90 min"], [120, "2 hours"]].map(([value, label]) => ({
+    label,
+    value
+  })),
+  text: {
+    ph: "or type minutes",
+    kind: "number",
+    parse: obNum(5, 480),
+    show: v => `${v} min`
+  }
+}, {
+  id: "dpw",
+  when: a => !!a.goal,
+  ask: () => "And how many days a week?",
+  chips: () => [3, 4, 5, 6, 7].map(d => ({
+    label: d === 7 ? "Every day" : `${d} days`,
+    value: d
+  }))
+}, {
+  id: "schedule",
+  ask: (a, c) => {
+    const g = obGoal(a, c.today),
+      f = g && forecastGoal(g, [], null, c.today);
+    if (!f || !f.eta) return "When are you sharpest? Your hardest work goes there.";
+    let t = `Here's the math: about ${Math.round(f.remaining / 6) / 10} hours left, at ${g.minPerDay} min a day, ${g.daysPerWeek === 7 ? "every day" : g.daysPerWeek + " days a week"}. That puts your finish around ${fmtDate(f.eta)}.`;
+    if (g.target) t += f.gap <= 0 ? ` Your target is ${fmtDate(g.target)}, so you have room to spare.` : ` Your target is ${fmtDate(g.target)}, which would take about ${Math.ceil(f.need)} min every day instead. We can adjust as we go.`;
+    return t + "\n\nI'll keep updating that date from what you really get done, not what you plan.\n\nWhen are you sharpest? I'll put your goal work there.";
+  },
+  chips: () => Object.keys(SCHED_H).map(o => ({
+    label: o,
+    value: o
+  })),
+  skip: ""
+}, {
+  id: "challenge",
+  ask: () => "What gets in your way most?",
+  chips: () => Object.keys(CHALLENGE_TIPS).map(o => ({
+    label: o,
+    value: o
+  })),
+  skip: ""
+}, {
+  id: "extras",
+  ask: a => `${a.challenge ? `${a.challenge}. Got it, I'll watch for that.` : "Okay."}\n\nBesides your goal, should I make room for anything else each day? Pick any, or none.`,
+  multi: () => ["Study & learning", "Health & exercise", "Family", "Creative work", "Recovery"],
+  none: a => a.goal ? "Just my goal" : "Nothing else"
+}, {
+  id: "routine",
+  ask: () => "Last one. Anything fixed in your day I should plan around? School, practice, a job...",
+  text: {
+    ph: "e.g. school 8 to 3, practice at 4",
+    parse: v => v.trim().slice(0, 200) || null
+  },
+  skip: ""
+}, {
+  id: "setup",
+  ask: (a, c) => {
+    const g = obGoal(a, c.today),
+      f = g && forecastGoal(g, [], null, c.today);
+    const lines = [`Here's what I've got, ${c.name}:`];
+    if (g) lines.push(`• Goal: ${g.title}`, `• Finish forecast: ${f && f.eta ? fmtDate(f.eta) : "once you log some work"}${g.target ? ` (target ${fmtDate(g.target)})` : ""}`, `• Goal work: ${g.minPerDay} min, ${g.daysPerWeek === 7 ? "every day" : g.daysPerWeek + " days a week"}`);else lines.push("• No goal yet. You can set one any time from Home.");
+    if (a.schedule) lines.push(`• Sharpest: ${a.schedule}`);
+    if (a.challenge) lines.push(`• Watch out for: ${a.challenge}`);
+    return lines.join("\n") + "\n\nHow do you want to set up your tasks? I won't add anything you don't pick.";
+  },
+  chips: () => [{
+    label: "Build my first plan",
+    value: "plan"
+  }, {
+    label: "I'll add my own tasks",
+    value: "own"
+  }]
+}];
 function Onboarding({
   onDone,
-  onDemo
+  onDemo,
+  onCancel,
+  initialName
 }) {
-  const [step, setStep] = useState(-1);
-  const [name, setName] = useState("");
-  const [profile, setProfile] = useState({});
+  const [stage, setStage] = useState("hello");
+  const [name, setName] = useState(initialName || "");
+  const [msgs, setMsgs] = useState([]);
+  const [qi, setQi] = useState(0);
+  const [ans, setAns] = useState({});
+  const [typing, setTyping] = useState(false);
   const [text, setText] = useState("");
   const [sel, setSel] = useState([]);
-  const [comp, setComp] = useState("partner");
-  const q = step >= 0 ? OB[step] : null;
-  const pct = step < 0 ? 0 : Math.round((step + 1) / OB.length * 100);
-  function commit(skip) {
-    if (!q) return;
-    const val = skip ? q.type === "multi" ? [] : "" : q.type === "companion" ? comp : q.type === "text" ? text.trim() : q.type === "multi" ? sel : sel[0] || "";
-    const np = {
-      ...profile,
-      [q.id]: val
+  const [plan, setPlan] = useState(null);
+  const [past, setPast] = useState([]);
+  const endR = useRef(null),
+    tm = useRef(null);
+  useEffect(() => () => clearTimeout(tm.current), []);
+  useEffect(() => {
+    if (endR.current && endR.current.scrollIntoView) endR.current.scrollIntoView({
+      block: "end"
+    });
+  }, [msgs.length, typing, plan, qi]);
+  const today = todayStr();
+  const mkCtx = a => {
+    const comp = COMPANIONS.find(c => c.id === (a.companion || "partner")) || COMPANIONS[0];
+    return {
+      name: name.trim() || "friend",
+      comp,
+      cn: a.compName || comp.n,
+      today
     };
-    if (q.id === "companion") np.companionType = skip ? "partner" : val;
-    if (q.id === "compName") np.companionName = skip ? "" : text.trim();
-    setProfile(np);
-    setSel([]);
-    setText("");
-    if (step >= OB.length - 1) onDone(name.trim(), np);else setStep(s => s + 1);
+  };
+  const ctx = mkCtx(ans);
+  const q = qi < OBQ.length ? OBQ[qi] : null;
+  const nextIndex = (from, a) => {
+    let i = from;
+    while (i < OBQ.length && OBQ[i].when && !OBQ[i].when(a)) i++;
+    return i;
+  };
+  const speak = (textOrFn, after) => {
+    setTyping(true);
+    clearTimeout(tm.current);
+    tm.current = setTimeout(() => {
+      setTyping(false);
+      setMsgs(m => m.concat([{
+        role: "ai",
+        text: typeof textOrFn === "function" ? textOrFn() : textOrFn
+      }]));
+      if (after) after();
+    }, 600);
+  };
+  function begin() {
+    if (!name.trim()) return;
+    setStage("chat");
+    speak(() => OBQ[0].ask({}, mkCtx({})));
   }
-  function next() {
-    if (step === -1) {
-      if (name.trim()) setStep(0);
+  function buildPlan(a) {
+    const g = obGoal(a, today);
+    const r = offlinePlan({
+      name: name.trim(),
+      profile: {
+        goal: g ? [g.cat] : [],
+        priorities: a.extras || [],
+        challenge: a.challenge,
+        schedule: a.schedule
+      }
+    }, analyze([]), [], g, true);
+    return {
+      tomorrow: !!r.tomorrow,
+      blocks: r.blocks.map(b => ({
+        ...b,
+        on: true
+      }))
+    };
+  }
+  function finish(a, tasks, own) {
+    const g = obGoal(a, today);
+    onDone({
+      name: name.trim(),
+      goal: g,
+      tasks,
+      own: !!own,
+      profile: {
+        goal: g ? [g.cat] : [],
+        goalText: a.goal || "",
+        priorities: a.extras || [],
+        challenge: a.challenge || "",
+        schedule: a.schedule || "",
+        dailyTasks: a.routine || "",
+        companionType: a.companion || "partner",
+        companionName: a.compName || ""
+      }
+    });
+  }
+  function answer(value, label) {
+    if (typing || !q) return;
+    const na = {
+      ...ans,
+      [q.id]: value
+    };
+    setPast(h => h.concat([{
+      qi,
+      ans,
+      n: msgs.length
+    }]));
+    setAns(na);
+    setText("");
+    setSel([]);
+    setMsgs(m => m.concat([{
+      role: "user",
+      text: label
+    }]));
+    if (q.id === "setup") {
+      setQi(OBQ.length);
+      if (value === "own") {
+        finish(na, [], true);
+        return;
+      }
+      const pl = buildPlan(na);
+      speak(pl.blocks.length ? `${pl.tomorrow ? "It's late, so this is a plan for tomorrow. " : ""}Here's a first plan built around your answers. Untick anything you don't want.` : "There's nothing to plan around yet, so we'll start with a clean list.", () => setPlan(pl));
       return;
     }
-    commit(false);
+    const ni = nextIndex(qi + 1, na);
+    setQi(ni);
+    speak(() => OBQ[ni].ask(na, mkCtx(na)));
   }
-  function tog(o) {
-    if (q.type === "single") setSel([o]);else setSel(p => p.includes(o) ? p.filter(x => x !== o) : [...p, o]);
+  function back() {
+    if (!past.length || typing) return;
+    const h = past[past.length - 1];
+    setPast(p => p.slice(0, -1));
+    setAns(h.ans);
+    setQi(h.qi);
+    setMsgs(m => m.slice(0, h.n));
+    setPlan(null);
+    setText("");
+    setSel([]);
   }
-  return React.createElement("div", {
+  function sendText() {
+    if (!q || !q.text) return;
+    const v = q.text.parse(text);
+    if (v == null) return;
+    answer(v, q.text.show ? q.text.show(v) : String(v));
+  }
+  if (stage === "hello") return React.createElement("div", {
     className: "ob"
   }, React.createElement("div", {
     className: "ob-inner"
-  }, step === -1 ? React.createElement("div", {
+  }, React.createElement("div", {
     className: "ob-hello"
   }, React.createElement("div", {
     className: "logo logo-lg"
@@ -2313,90 +2938,163 @@ function Onboarding({
     value: name,
     onChange: e => setName(e.target.value),
     onKeyDown: e => {
-      if (e.key === "Enter") next();
+      if (e.key === "Enter") begin();
     },
     placeholder: "Your name",
     autoFocus: true
   }), React.createElement("button", {
     className: "btn btn-ac btn-block btn-lg",
-    onClick: next,
+    onClick: begin,
     disabled: !name.trim()
-  }, "Meet your companion"), React.createElement("button", {
+  }, "Meet your companion"), onCancel ? React.createElement("button", {
+    className: "btn btn-link btn-block",
+    onClick: onCancel
+  }, "Cancel, keep things as they are") : React.createElement("button", {
     className: "btn btn-link btn-block",
     onClick: () => onDemo(name.trim())
-  }, "Explore with a demo week instead"))) : React.createElement("div", {
-    className: "card ob-card"
+  }, "Explore with a demo week instead")))));
+  const chips = q && !typing && q.chips ? q.chips(ans, ctx) : [];
+  const multi = q && !typing && q.multi ? q.multi(ans, ctx) : null;
+  const counts = x => !x.when || ans.goal === undefined || x.when(ans);
+  const asked = OBQ.filter(counts).length;
+  const stepNo = Math.min(asked, OBQ.slice(0, qi).filter(counts).length + 1);
+  const picked = plan ? plan.blocks.filter(b => b.on) : [];
+  return React.createElement("div", {
+    className: "screen ob-chat"
   }, React.createElement("div", {
-    className: "ob-prog"
+    className: "chat-top"
+  }, past.length > 0 && React.createElement("button", {
+    className: "btn btn-ghost",
+    onClick: back,
+    disabled: typing
+  }, "Back"), React.createElement("div", {
+    className: "chat-who"
   }, React.createElement("div", {
-    className: "ob-prog-row"
-  }, React.createElement("span", null, "Setting up your companion"), React.createElement("span", null, step + 1, " of ", OB.length)), React.createElement("div", {
-    className: "bar"
+    className: "avatar"
+  }, ctx.comp.e), React.createElement("div", null, React.createElement("b", null, ctx.cn), React.createElement("div", {
+    className: "small muted"
+  }, plan ? "Your first plan" : `Getting to know you, ${stepNo} of ${asked}`)))), React.createElement("div", {
+    className: "bar",
+    style: {
+      borderRadius: 0,
+      height: 3
+    }
   }, React.createElement("i", {
     style: {
-      width: pct + "%"
+      width: (plan ? 100 : Math.round((stepNo - 1) / asked * 100)) + "%"
     }
-  }))), React.createElement("h2", {
-    className: "ob-q"
-  }, q.q), React.createElement("p", {
-    className: "muted"
-  }, q.sub), q.type === "companion" && React.createElement("div", {
-    className: "opt-list"
-  }, COMPANIONS.map(a => React.createElement("button", {
-    key: a.id,
-    className: "opt" + (comp === a.id ? " on" : ""),
-    onClick: () => setComp(a.id)
+  })), React.createElement("div", {
+    className: "chat-body"
+  }, React.createElement("div", {
+    className: "chat-col"
+  }, msgs.map((m, i) => React.createElement("div", {
+    key: i,
+    className: "msg " + (m.role === "user" ? "msg-u" : "msg-a")
+  }, m.role === "ai" && React.createElement("div", {
+    className: "msg-who"
   }, React.createElement("span", {
-    className: "opt-emoji"
-  }, a.e), React.createElement("span", {
+    className: "avatar sm"
+  }, ctx.comp.e), ctx.cn), React.createElement("div", {
+    className: "bubble"
+  }, m.text))), typing && React.createElement("div", {
+    className: "msg msg-a"
+  }, React.createElement("div", {
+    className: "bubble"
+  }, React.createElement("span", {
+    className: "typing"
+  }, React.createElement("i", null), React.createElement("i", null), React.createElement("i", null)))), plan && plan.blocks.length > 0 && React.createElement("div", {
+    className: "opt-list"
+  }, plan.blocks.map((b, i) => React.createElement("button", {
+    key: i,
+    className: "opt" + (b.on ? " on" : ""),
+    "aria-pressed": b.on,
+    onClick: () => setPlan(pl => ({
+      ...pl,
+      blocks: pl.blocks.map((x, j) => j === i ? {
+        ...x,
+        on: !x.on
+      } : x)
+    }))
+  }, React.createElement("span", {
+    className: "tick" + (b.on ? " on" : "")
+  }, b.on ? "✓" : ""), React.createElement("span", {
     className: "opt-body"
-  }, React.createElement("b", null, a.n), React.createElement("span", {
+  }, React.createElement("b", {
+    className: "w5"
+  }, b.task), React.createElement("span", {
     className: "muted small"
-  }, a.d)), comp === a.id && React.createElement("span", {
-    className: "opt-check"
-  }, "✓")))), q.type === "text" && (q.id === "compName" ? React.createElement("input", {
-    className: "input input-lg",
+  }, b.time, ", ", fmtDur(b.duration), b.goal ? ", counts toward your goal" : ""))))), React.createElement("div", {
+    ref: endR
+  }))), React.createElement("div", {
+    className: "chat-input"
+  }, React.createElement("div", {
+    className: "chat-col"
+  }, plan ? React.createElement(React.Fragment, null, React.createElement("button", {
+    className: "btn btn-ac btn-block btn-lg",
+    onClick: () => finish(ans, picked.map((b, i) => blockTask(b, i, plan.tomorrow ? addDays(today, 1) : "")), false)
+  }, picked.length ? `Add ${plural(picked.length, "task")} and start` : "Start with no tasks"), picked.length > 0 && React.createElement("button", {
+    className: "btn btn-link btn-block",
+    onClick: () => finish(ans, [], true)
+  }, "Skip the plan, I'll add my own")) : q && !typing ? React.createElement(React.Fragment, null, chips.length > 0 && (chips[0].hint ? React.createElement("div", {
+    className: "opt-list",
+    style: {
+      margin: 0
+    }
+  }, chips.map(c => React.createElement("button", {
+    key: c.label,
+    className: "opt",
+    onClick: () => answer(c.value, c.label)
+  }, React.createElement("span", {
+    className: "opt-body"
+  }, React.createElement("b", null, c.label), React.createElement("span", {
+    className: "muted small"
+  }, c.hint))))) : React.createElement("div", {
+    className: "starters",
+    style: {
+      marginTop: 0
+    }
+  }, chips.map(c => React.createElement("button", {
+    key: c.label,
+    className: "chip",
+    onClick: () => answer(c.value, c.label)
+  }, c.label)))), multi && React.createElement(React.Fragment, null, React.createElement("div", {
+    className: "starters",
+    style: {
+      marginTop: 0
+    }
+  }, multi.map(o => React.createElement("button", {
+    key: o,
+    className: "chip" + (sel.includes(o) ? " on" : ""),
+    "aria-pressed": sel.includes(o),
+    onClick: () => setSel(p => p.includes(o) ? p.filter(x => x !== o) : p.concat([o]))
+  }, o))), React.createElement("button", {
+    className: "btn btn-ac btn-block mt-s",
+    onClick: () => answer(sel, sel.length ? sel.join(", ") : q.none(ans))
+  }, sel.length ? `Add ${sel.length === 1 ? "this" : "these " + sel.length}` : q.none(ans))), q.text && React.createElement("div", {
+    className: "row gap mt-s"
+  }, React.createElement("input", {
+    id: "ob-answer",
+    className: "input grow",
+    type: q.text.kind === "date" ? "date" : q.text.kind === "number" ? "number" : "text",
+    inputMode: q.text.kind === "number" ? "decimal" : undefined,
+    min: q.text.kind === "date" ? addDays(today, 1) : undefined,
+    "aria-label": q.text.kind === "date" ? "Pick a date" : "Your answer",
     value: text,
     onChange: e => setText(e.target.value),
     onKeyDown: e => {
-      if (e.key === "Enter") next();
+      if (e.key === "Enter") sendText();
     },
-    placeholder: q.ph,
-    autoFocus: true
-  }) : React.createElement("textarea", {
-    className: "input",
-    rows: 4,
-    value: text,
-    onChange: e => setText(e.target.value),
-    placeholder: q.ph,
-    autoFocus: true
-  })), (q.type === "multi" || q.type === "single") && React.createElement("div", {
-    className: "opt-list"
-  }, q.opts.map(o => {
-    const on = sel.includes(o);
-    return React.createElement("button", {
-      key: o,
-      className: "opt" + (on ? " on" : ""),
-      onClick: () => tog(o)
-    }, React.createElement("span", {
-      className: "tick" + (q.type === "single" ? " round" : "") + (on ? " on" : "")
-    }, on ? "✓" : ""), React.createElement("span", {
-      className: "opt-body"
-    }, React.createElement("b", {
-      className: "w5"
-    }, o)));
-  })), React.createElement("div", {
-    className: "row gap mt"
-  }, step > 0 && React.createElement("button", {
-    className: "btn btn-ghost grow",
-    onClick: () => setStep(s => s - 1)
-  }, "Back"), React.createElement("button", {
-    className: "btn btn-ac grow2",
-    onClick: next
-  }, step >= OB.length - 1 ? "Start forging 🚀" : "Continue")), React.createElement("button", {
+    placeholder: q.text.ph || ""
+  }), React.createElement("button", {
+    className: "btn btn-ac",
+    onClick: sendText,
+    disabled: q.text.parse(text) == null
+  }, q.text.kind === "date" ? "Set date" : "Send")), q.skip !== undefined && React.createElement("button", {
     className: "btn btn-link btn-block",
-    onClick: () => commit(true)
-  }, "Skip this question"))));
+    onClick: () => answer(q.skip, "Skip")
+  }, "Skip this one")) : React.createElement("p", {
+    className: "small muted center-t"
+  }, typing ? `${ctx.cn} is typing…` : ""))));
 }
 function ChatScreen({
   settings,
@@ -3004,8 +3702,6 @@ function FutureYouCalc({
     className: "note mt"
   }, "Add it as a daily task and TimeForge will protect that time for you.")));
 }
-const isIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
-const isAndroid = () => /Android/i.test(navigator.userAgent);
 // Calendar times are "floating" local times, so they land at the same clock time the plan shows.
 function icsStamp(day, min) {
   const d = new Date(day + "T00:00:00");
@@ -3172,7 +3868,12 @@ function App() {
   const [showLB, setShowLB] = useState(false);
   const [strike, setStrike] = useState(null);
   const [pause, setPause] = useState(null);
-  const [deepMins, setDeepMins] = useState(50);
+  const [deepMins, setDeepMins] = useState(() => clamp(parseInt(BOOT.state.settings.deepMins, 10) || 50, 5, 240));
+  const [deepRaw, setDeepRaw] = useState(() => String(clamp(parseInt(BOOT.state.settings.deepMins, 10) || 50, 5, 240)));
+  const [deepGoal, setDeepGoal] = useState(true);
+  const [redo, setRedo] = useState(false);
+  const [gForm, setGForm] = useState(null);
+  const [repDays, setRepDays] = useState(7);
   const [deepHard, setDeepHard] = useState(true);
   const [calLead, setCalLead] = useState(10);
   const [custComp, setCustComp] = useState(false);
@@ -3402,7 +4103,10 @@ function App() {
   }, []);
   const A = useMemo(() => analyze(D.events), [D.events]);
   const rules = useMemo(() => A.rules.filter(r => !D.rulesOff[r.key]), [A, D.rulesOff]);
-  const context = useMemo(() => buildContext(S, A, rules, D.tasks), [S, A, rules, D.tasks]);
+  const fc = useMemo(() => forecastGoal(D.goal, D.events, A, D.day), [D.goal, D.events, A, D.day]);
+  const goalText = D.goal && fc ? goalSentence(D.goal, fc) : "";
+  const context = useMemo(() => buildContext(S, A, rules, D.tasks, D.goal ? `Main goal: "${D.goal.title}" (about ${D.goal.totalH} hours of work in total). ${goalText} When you schedule work on this goal, name the block exactly "${D.goal.title}".` : ""), [S, A, rules, D.tasks, D.goal, goalText]);
+  const dm = clamp(parseInt(deepRaw, 10) || deepMins, 5, 240);
   const sorted = useMemo(() => [...D.tasks].sort((a, b) => toMin(a.scheduled) - toMin(b.scheduled)), [D.tasks]);
   const doneT = D.tasks.filter(t => t.done);
   const pct = D.tasks.length ? Math.round(doneT.length / D.tasks.length * 100) : 0;
@@ -3581,7 +4285,8 @@ function App() {
       energy: t.energy,
       category: t.category,
       color: t.color || T.ac,
-      aiReason: t.aiReason || ""
+      aiReason: t.aiReason || "",
+      goal: !!t.goal
     } : {
       title: "",
       scheduled: fromMin(Math.ceil((nowMin + 15) / 15) * 15),
@@ -3589,7 +4294,8 @@ function App() {
       energy: "medium",
       category: "focus",
       color: hexOk(T.ac) ? T.ac : "#00e676",
-      aiReason: ""
+      aiReason: "",
+      goal: false
     });
     setTaskModal(true);
   }
@@ -3620,7 +4326,8 @@ function App() {
       desc: String(b.desc || ""),
       why: String(b.why || ""),
       energy: ["high", "medium", "low"].includes(b.energy) ? b.energy : "medium",
-      category: CATS.includes(b.category) ? b.category : "focus"
+      category: CATS.includes(b.category) ? b.category : "focus",
+      goal: !!b.goal
     })).sort((a, b) => toMin(a.time) - toMin(b.time));
   }
   function adjustBlocks(blocks) {
@@ -3653,13 +4360,17 @@ function App() {
       planCtl.current = null;
       if (r && Array.isArray(r.blocks) && r.blocks.length) src = "ai";else r = null;
     }
-    if (!r) r = offlinePlan(S, A, rules);
-    const blocks = adjustBlocks(sanitizeBlocks(r.blocks));
+    if (!r) r = offlinePlan(S, A, rules, D.goal);
+    const blocks = adjustBlocks(sanitizeBlocks(r.blocks)).map(b => D.goal && !b.goal && sameTask(b.task, D.goal.title) ? {
+      ...b,
+      goal: true
+    } : b);
     setPlan({
       greeting: String(r.greeting || ""),
       focus: String(r.focus || ""),
       tip: String(r.tip || ""),
       insights: r.insights && typeof r.insights === "object" ? r.insights : null,
+      tomorrow: !!r.tomorrow,
       src
     });
     setEPlan(blocks);
@@ -3683,18 +4394,7 @@ function App() {
       [i]: false
     }));
   }
-  const blockToTask = (b, i) => ({
-    id: uid() + i,
-    title: b.task,
-    scheduled: b.time,
-    duration: b.duration,
-    energy: b.energy,
-    category: b.category,
-    done: false,
-    skipped: false,
-    color: catColor(b.category),
-    aiReason: b.adjusted ? `${b.adjusted}. ${b.why}` : b.why
-  });
+  const blockToTask = (b, i) => blockTask(b, i, plan && plan.tomorrow ? addDays(D.day, 1) : "");
   function addBlock(b, i) {
     const replace = D.flags.defaultTasks && !D.tasks.some(t => t.done);
     commit({
@@ -3800,8 +4500,9 @@ function App() {
     S,
     A,
     rules,
-    tasks: D.tasks
-  }), [S, A, rules, D.tasks]);
+    tasks: D.tasks,
+    goalText
+  }), [S, A, rules, D.tasks, goalText]);
   function loadDemo(nm) {
     commit(buildDemo(Dref.current, nm));
     setPlan(null);
@@ -3877,21 +4578,42 @@ function App() {
       tourDone: true
     }));
   };
-  if (!D.onboarded) {
+  if (!D.onboarded || redo) {
     return React.createElement(Onboarding, {
+      initialName: S.name,
       onDemo: nm => loadDemo(nm),
-      onDone: (name, profile) => {
+      onCancel: redo ? () => setRedo(false) : undefined,
+      onDone: r => {
         commit({
           ...D,
           onboarded: true,
           settings: {
             ...S,
-            name,
-            profile,
-            companionType: profile.companionType || "partner",
-            companionName: profile.companionName || ""
+            name: r.name,
+            profile: {
+              ...P,
+              ...r.profile
+            },
+            companionType: r.profile.companionType || "partner",
+            companionName: r.profile.companionName || ""
+          },
+          goal: r.goal || D.goal,
+          tasks: D.tasks.concat(r.tasks),
+          flags: {
+            ...D.flags,
+            defaultTasks: false
           }
         });
+        setRedo(false);
+        setPlan(null);
+        setEPlan([]);
+        if (r.own) {
+          setTab("tasks");
+          say("You're set. Tap Add task to create your first one.", "ac", 6000);
+        } else {
+          setTab("home");
+          if (r.tasks.length) say(`${plural(r.tasks.length, "task")} added. Let's go.`, "ac", 4500);
+        }
         if (!D.flags.tourDone) setTimeout(openGuide, 500);
       }
     });
@@ -3906,7 +4628,9 @@ function App() {
     style: {
       color: catColor(t.category)
     }
-  }, "#", t.category), t.completedAt && React.createElement("span", {
+  }, "#", t.category), t.goal && React.createElement("span", {
+    className: "ac-t"
+  }, "🎯 goal"), t.completedAt && React.createElement("span", {
     className: "ac-t"
   }, "done ", t.completedAt));
   function renderHome() {
@@ -3987,7 +4711,28 @@ function App() {
     }, D.tasks.length ? "Everything's handled 🎉" : "Your day is empty"), React.createElement("button", {
       className: "btn btn-ac mt-s",
       onClick: () => setTab("plan")
-    }, D.tasks.length ? "Plan tomorrow" : `Let ${cn} build it`)))), React.createElement("div", {
+    }, D.tasks.length ? "Plan tomorrow" : `Let ${cn} build it`)))), goalCard(false), React.createElement("div", {
+      className: "card row between gap wrap"
+    }, React.createElement("div", null, React.createElement("b", null, "🛡️ Deep Focus"), React.createElement("div", {
+      className: "small muted"
+    }, "No pause, no early exit. Set your minutes:")), React.createElement("div", {
+      className: "row gap-xs"
+    }, React.createElement("input", {
+      className: "input input-sm",
+      type: "number",
+      inputMode: "numeric",
+      min: 5,
+      max: 240,
+      value: deepRaw,
+      "aria-label": "Deep Focus minutes",
+      onChange: e => setDeepRaw(e.target.value),
+      onBlur: () => pickDeep(dm)
+    }), React.createElement("span", {
+      className: "small muted"
+    }, "min"), React.createElement("button", {
+      className: "btn btn-ac sm",
+      onClick: () => startDeep(true)
+    }, "Start"))), React.createElement("div", {
       className: "grid2"
     }, React.createElement("button", {
       className: "card card-btn",
@@ -4315,7 +5060,7 @@ function App() {
   function renderInsights() {
     return React.createElement("div", {
       className: "stack"
-    }, React.createElement("div", {
+    }, goalCard(true), reportCard(), React.createElement("div", {
       className: "card card-soft"
     }, React.createElement("h2", {
       className: "h2"
@@ -4567,7 +5312,39 @@ function App() {
     setPause(null);
     say(`${min}-minute ${app} break started. Come back when it's up.`, "ac", 4500);
   }
-  function endDeep(min, completed) {
+  function pickDeep(m) {
+    const v = clamp(parseInt(m, 10) || 50, 5, 240);
+    setDeepMins(v);
+    setDeepRaw(String(v));
+    if (S.deepMins !== v) upS({
+      deepMins: v
+    });
+    return v;
+  }
+  function startDeep(hard) {
+    const v = pickDeep(dm);
+    setFocus({
+      task: null,
+      mins: v,
+      deep: hard,
+      goal: deepGoal && !!D.goal
+    });
+  }
+  function endDeep(min, completed, forGoal) {
+    // A finished session is real work at a real hour, so the behavior engine and the goal forecast both see it.
+    if (completed) up("events", ev => ev.concat([{
+      ...mkEvent({
+        id: "deep-" + uid(),
+        title: forGoal && D.goal ? D.goal.title : "Deep Focus session",
+        category: "focus",
+        scheduled: fromMin(Math.max(0, nowMin - min)),
+        duration: min,
+        goal: !!forGoal && !!D.goal
+      }, "done", D.day, {
+        late: 0,
+        deep: true
+      })
+    }]).slice(-800));
     up("guard", g => {
       const td = g.today || {};
       return {
@@ -4581,9 +5358,199 @@ function App() {
         }
       };
     });
-    if (completed) say(`Deep Focus done: ${min} minutes protected. +50 Guard XP.`, "ac", 5000);
+    if (completed) say(`Deep Focus done: ${min} minutes protected${forGoal && D.goal ? ", counted toward your goal" : ""}. +50 Guard XP.`, "ac", 5000);
   }
   const upcoming = () => sorted.filter(t => !t.done && !t.skipped && /^\d\d:\d\d$/.test(t.scheduled || "") && toMin(t.scheduled) >= nowMin);
+  function openGoal() {
+    const g = D.goal;
+    setGForm(g ? {
+      title: g.title,
+      totalH: String(g.totalH),
+      doneH: String(Math.round((g.baseMin || 0) / 6) / 10),
+      minPerDay: String(g.minPerDay || 30),
+      daysPerWeek: g.daysPerWeek || 5,
+      target: g.target || ""
+    } : {
+      title: (P.goalText || "").slice(0, 60),
+      totalH: "",
+      doneH: "0",
+      minPerDay: "30",
+      daysPerWeek: 5,
+      target: ""
+    });
+  }
+  const gOk = gForm && gForm.title.trim().length >= 3 && parseFloat(gForm.totalH) >= 1;
+  function saveGoal() {
+    if (!gOk) return;
+    const totalH = clamp(parseFloat(gForm.totalH), 1, 10000);
+    const title = gForm.title.trim().slice(0, 60);
+    const cat = matchGoalCat(title);
+    commit({
+      ...D,
+      goal: {
+        title,
+        cat,
+        totalH,
+        baseMin: Math.round(clamp(parseFloat(gForm.doneH) || 0, 0, totalH) * 60),
+        minPerDay: clamp(parseInt(gForm.minPerDay, 10) || 30, 5, 480),
+        daysPerWeek: clamp(parseInt(gForm.daysPerWeek, 10) || 5, 1, 7),
+        target: /^\d{4}-\d{2}-\d{2}$/.test(gForm.target) && gForm.target > D.day ? gForm.target : "",
+        createdAt: D.goal && D.goal.createdAt ? D.goal.createdAt : D.day
+      },
+      settings: {
+        ...S,
+        profile: {
+          ...P,
+          goal: [cat].concat(arr(P.goal).filter(x => x !== cat)),
+          goalText: title
+        }
+      }
+    });
+    setGForm(null);
+    say("Goal saved. Your finish date is on Home and in Insights.", "ac", 5000);
+  }
+  function goalCard(full) {
+    const g = D.goal;
+    if (!g || !fc) return React.createElement("div", {
+      className: "card"
+    }, React.createElement("b", null, "🎯 When will you reach your goal?"), React.createElement("p", {
+      className: "small muted mt-xs"
+    }, "Tell ", cn, " what you're working toward and how big it is. You'll get a finish date that updates from what you actually get done."), React.createElement("button", {
+      className: "btn btn-ac mt-s",
+      onClick: openGoal
+    }, "Set my goal"));
+    const hrs = Math.round(fc.remaining / 6) / 10;
+    const tone = fc.status === "behind" || fc.status === "stalled" ? "tag tag-warn" : "tag tag-ac";
+    const statusText = fc.status === "done" ? "Goal reached" : fc.status === "stalled" ? "No pace yet" : fc.status === "open" ? "No deadline set" : fc.status === "on" ? fc.gap === 0 ? `Right on your ${fmtDate(g.target)} target` : `${plural(-fc.gap, "day")} ahead of your ${fmtDate(g.target)} target` : `${plural(fc.gap, "day")} past your ${fmtDate(g.target)} target`;
+    return React.createElement("div", {
+      className: "card goal-card"
+    }, React.createElement("div", {
+      className: "row between gap"
+    }, React.createElement("b", null, "🎯 ", g.title), React.createElement("button", {
+      className: "btn btn-link sm",
+      onClick: openGoal
+    }, "Edit")), React.createElement("div", {
+      className: "bar mt-s"
+    }, React.createElement("i", {
+      style: {
+        width: Math.min(100, fc.pct) + "%"
+      }
+    })), React.createElement("div", {
+      className: "row between small muted mt-xs"
+    }, React.createElement("span", null, Math.round(fc.pct), "% done"), React.createElement("span", null, fc.done ? "all hours logged" : `${hrs} h to go`)), React.createElement("p", {
+      className: "goal-eta mt-s"
+    }, fc.done ? "You did the work. 🎉" : fc.status === "stalled" ? "No finish date yet" : React.createElement(React.Fragment, null, "On pace to finish ", React.createElement("b", {
+      className: "ac-t"
+    }, fmtDate(fc.eta)))), !fc.done && fc.status !== "stalled" && fc.early !== fc.late && React.createElement("p", {
+      className: "small muted"
+    }, "Most likely between ", fmtDate(fc.early), " and ", fmtDate(fc.late), "."), React.createElement("div", {
+      className: "row gap-xs wrap mt-s"
+    }, React.createElement("span", {
+      className: tone
+    }, statusText), !fc.done && fc.pace > 0 && React.createElement("span", {
+      className: "tag"
+    }, Math.round(fc.pace), " min/day pace")), fc.status === "stalled" && React.createElement("p", {
+      className: "small muted mt-xs"
+    }, "Mark the tasks that move this goal as \"Counts toward my goal\", or run a Deep Focus session, and I'll work out your pace."), !fc.done && (fc.status === "behind" || fc.status === "close") && fc.need && React.createElement("p", {
+      className: "small mt-xs"
+    }, "To hit ", fmtDate(g.target), " you'd need about ", React.createElement("b", null, Math.ceil(fc.need), " min a day"), ". You're at ", Math.round(fc.pace), "."), full && !fc.done && React.createElement(React.Fragment, null, React.createElement("p", {
+      className: "small muted mt-s"
+    }, forecastBasis(g, fc)), fc.trend != null && Math.abs(fc.trend) >= 3 && React.createElement("p", {
+      className: "small mt-xs"
+    }, fc.trend > 0 ? `Speeding up: ${Math.round(fc.trend)} more min a day this week than last.` : `Slowing down: ${Math.round(-fc.trend)} fewer min a day this week than last.`), React.createElement("details", {
+      className: "mt-s"
+    }, React.createElement("summary", {
+      className: "small ac-t",
+      style: {
+        cursor: "pointer"
+      }
+    }, "How this is calculated"), React.createElement("p", {
+      className: "small muted mt-xs"
+    }, fmtDur(Math.round(fc.remaining)), " of work left ÷ ", Math.round(fc.pace), " min a day = ", fc.pace > 0 ? plural(Math.ceil(fc.remaining / fc.pace), "day") : "no date", ". Days off count as zero, so the date is honest about breaks. The range widens when your days are uneven and narrows as you get consistent."))));
+  }
+  async function exportCSV() {
+    if (!D.events.length) {
+      say("Nothing to export yet. Finish or skip a task first.", "warn", 4500);
+      return;
+    }
+    try {
+      const how = await saveFile("TimeForge-history-" + D.day + ".csv", "text/csv", buildCSV(D.events));
+      if (how === "downloaded") say("Your history was saved as a spreadsheet file (CSV).", "ac", 5000);
+    } catch (e) {
+      say("Couldn't export here. Try again from a regular browser tab.", "warn", 6000);
+    }
+  }
+  async function shareReport(textOut) {
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: "My TimeForge report",
+          text: textOut
+        });
+        return;
+      }
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+    }
+    try {
+      await navigator.clipboard.writeText(textOut);
+      say("Report copied. Paste it anywhere.", "ac", 4000);
+    } catch (e) {
+      say("Couldn't copy the report on this browser.", "warn", 4500);
+    }
+  }
+  function reportCard() {
+    const r = periodReport(D.events, D.guard, repDays, D.day),
+      c = r.cur,
+      p = r.prev;
+    const label = repDays === 7 ? "week" : "month";
+    const txt = reportText(r, S.name, D.goal, fc) + (D.goal && fc && !fc.done && fc.eta ? ` Forecast finish: ${fmtDate(fc.eta)}.` : "");
+    const delta = (a, b, unit) => !p.total ? null : a === b ? "same as last " + label : `${a > b ? "▲" : "▼"} ${Math.abs(a - b)}${unit} vs last ${label}`;
+    const cell = (v, l, d, tone) => React.createElement("div", {
+      className: "stat",
+      key: l
+    }, React.createElement("div", {
+      className: "stat-v",
+      style: tone ? {
+        color: tone
+      } : undefined
+    }, v), React.createElement("div", {
+      className: "stat-l"
+    }, l), d && React.createElement("div", {
+      className: "small muted"
+    }, d));
+    return React.createElement("div", {
+      className: "card"
+    }, React.createElement("div", {
+      className: "row between gap wrap"
+    }, React.createElement("h3", {
+      className: "h3"
+    }, "Progress report"), React.createElement("div", {
+      className: "seg"
+    }, [[7, "This week"], [30, "This month"]].map(([d, l]) => React.createElement("button", {
+      key: d,
+      className: repDays === d ? "on" : "",
+      onClick: () => setRepDays(d)
+    }, l)))), React.createElement("p", {
+      className: "small muted"
+    }, fmtDate(r.from), " to ", fmtDate(r.to), ", compared with the ", repDays, " days before."), React.createElement("div", {
+      className: "stats4 mt-s"
+    }, cell(c.done, "tasks finished", delta(c.done, p.done, ""), "var(--ac)"), cell(c.total ? Math.round(c.rate * 100) + "%" : "–", "completion", c.total ? delta(Math.round(c.rate * 100), Math.round(p.rate * 100), " pts") : null), cell(fmtDur(c.min), "planned work done", delta(c.min, p.min, " min")), cell(`${c.activeDays}/${repDays}`, "active days", delta(c.activeDays, p.activeDays, ""))), React.createElement("div", {
+      className: "stats4 mt-s"
+    }, cell(D.goal ? fmtDur(c.goalMin) : "–", "on your goal", D.goal ? delta(c.goalMin, p.goalMin, " min") : "no goal set", "var(--ac)"), cell(c.bestHour != null ? pad(c.bestHour) + ":00" : "–", "strongest hour"), cell(c.resisted, "urges resisted"), cell(fmtDur(c.deepMin), "Deep Focus")), React.createElement("p", {
+      className: "note mt-s"
+    }, txt), React.createElement("div", {
+      className: "row gap wrap mt-s"
+    }, React.createElement("button", {
+      className: "btn btn-soft",
+      onClick: () => shareReport(txt)
+    }, "Share report"), React.createElement("button", {
+      className: "btn btn-ghost",
+      onClick: exportCSV
+    }, "Export my data (CSV)")), React.createElement("p", {
+      className: "small muted mt-xs"
+    }, "Reports are built on this device from your own history. Nothing is uploaded."));
+  }
   function exportCalendar() {
     const list = upcoming();
     if (!list.length) {
@@ -4612,15 +5579,33 @@ function App() {
       say("Couldn't make the calendar file here. Try the Google Calendar links instead.", "warn", 6000);
     }
   }
-  function calendarCard() {
+  async function shareCalendar() {
     const list = upcoming();
-    return React.createElement("div", {
-      className: "card"
-    }, React.createElement("h3", {
-      className: "h3"
-    }, "Reminders when TimeForge is closed"), React.createElement("p", {
-      className: "small muted"
-    }, "TimeForge can only alert you while it's open. Your phone's calendar can remind you any time, so add today's remaining tasks and it will ping you before each one."), React.createElement("div", {
+    if (!list.length) return;
+    try {
+      const file = new File([buildICS(list, D.day, calLead)], "TimeForge-" + D.day + ".ics", {
+        type: "text/calendar"
+      });
+      if (navigator.canShare && navigator.canShare({
+        files: [file]
+      })) {
+        await navigator.share({
+          files: [file],
+          title: "TimeForge plan"
+        });
+        return;
+      }
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+    }
+    exportCalendar();
+  }
+  // Optional: shown collapsed, and people can hide it for good (Settings brings it back).
+  function calendarCard() {
+    if (S.calHide) return null;
+    const list = upcoming();
+    const ios = isIOS();
+    const leadPicker = React.createElement("div", {
       className: "row gap wrap mt-s"
     }, React.createElement("span", {
       className: "small muted"
@@ -4632,21 +5617,11 @@ function App() {
       onClick: () => setCalLead(m)
     }, m, " min"))), React.createElement("span", {
       className: "small muted"
-    }, "before")), React.createElement("button", {
-      className: "btn btn-ac btn-block mt-s",
-      disabled: !list.length,
-      onClick: exportCalendar
-    }, list.length ? `Add ${plural(list.length, "task")} to my calendar` : "No upcoming tasks today"), list.length > 0 && React.createElement("details", {
-      className: "mt-s"
-    }, React.createElement("summary", {
-      className: "small muted",
-      style: {
-        cursor: "pointer"
-      }
-    }, "Use Google Calendar? Add them one at a time"), React.createElement("div", {
+    }, "before"));
+    const gLinks = React.createElement("div", {
       className: "stack mt-xs",
       style: {
-        gap: 4
+        gap: 6
       }
     }, list.map(t => React.createElement("a", {
       key: t.id,
@@ -4654,9 +5629,44 @@ function App() {
       href: gcalLink(t, D.day),
       target: "_blank",
       rel: "noopener"
-    }, "+ ", t.title, " at ", t.scheduled)))), React.createElement("p", {
-      className: "small muted mt-xs"
-    }, "Changed your plan? Delete the old events and add them again."));
+    }, "+ ", t.title, " at ", t.scheduled)));
+    return React.createElement("details", {
+      className: "card cal-card"
+    }, React.createElement("summary", {
+      className: "row between gap"
+    }, React.createElement("span", null, React.createElement("b", null, "📅 Reminders when TimeForge is closed"), " ", React.createElement("span", {
+      className: "small muted"
+    }, "(optional)")), React.createElement("span", {
+      className: "small ac-t cal-open nowrap"
+    }, "Set up")), React.createElement("p", {
+      className: "small muted mt-s"
+    }, "TimeForge can only alert you while it's open. If you want, add today's remaining tasks to your calendar and it will remind you before each one."), !list.length ? React.createElement("p", {
+      className: "small mt-s"
+    }, "No upcoming tasks left today.") : ios ? React.createElement(React.Fragment, null, React.createElement("p", {
+      className: "small mt-s"
+    }, React.createElement("b", null, "Google Calendar:"), " tap a task to add it. Google uses your usual alert time."), gLinks, React.createElement("p", {
+      className: "small mt"
+    }, React.createElement("b", null, "Apple Calendar:"), " share the plan, choose Save to Files, then open it in the Files app and tap Add All."), leadPicker, React.createElement("button", {
+      className: "btn btn-ghost btn-block mt-s",
+      onClick: shareCalendar
+    }, `Share ${plural(list.length, "task")} for Apple Calendar`)) : React.createElement(React.Fragment, null, leadPicker, React.createElement("button", {
+      className: "btn btn-ac btn-block mt-s",
+      onClick: exportCalendar
+    }, `Add ${plural(list.length, "task")} to my calendar`), React.createElement("p", {
+      className: "small muted mt-s"
+    }, "Use Google Calendar? Add them one at a time:"), gLinks), React.createElement("div", {
+      className: "row between gap wrap mt-s"
+    }, React.createElement("span", {
+      className: "small muted"
+    }, "Changed your plan? Delete the old events and add them again."), React.createElement("button", {
+      className: "btn-link small",
+      onClick: () => {
+        upS({
+          calHide: true
+        });
+        say("Hidden. You can turn it back on in Settings.", "ac", 4500);
+      }
+    }, "Don't show this")));
   }
   function breakBanner() {
     const b = D.guard.brk;
@@ -4716,26 +5726,42 @@ function App() {
       className: "h3"
     }, "Deep Focus"), React.createElement("p", {
       className: "small muted"
-    }, "Pick a length. In Deep mode there's no pause and no exit button, only an emergency exit behind a 30-second waiting room."), React.createElement("div", {
-      className: "seg mt-s"
+    }, "Set any length from 5 to 240 minutes. In Deep mode there's no pause and no exit button, only an emergency exit behind a 30-second waiting room."), React.createElement("div", {
+      className: "row gap wrap mt-s"
+    }, React.createElement("div", {
+      className: "seg"
     }, [25, 50, 90].map(m => React.createElement("button", {
       key: m,
-      className: deepMins === m ? "on" : "",
-      onClick: () => setDeepMins(m)
-    }, m, " min"))), React.createElement("div", {
+      className: dm === m ? "on" : "",
+      onClick: () => pickDeep(m)
+    }, m, " min"))), React.createElement("label", {
+      className: "small muted row gap-xs"
+    }, "or ", React.createElement("input", {
+      className: "input input-sm",
+      type: "number",
+      inputMode: "numeric",
+      min: 5,
+      max: 240,
+      value: deepRaw,
+      "aria-label": "Custom Deep Focus minutes",
+      onChange: e => setDeepRaw(e.target.value),
+      onBlur: () => pickDeep(dm)
+    }), " min")), React.createElement("div", {
       className: "row between setrow mt-s"
     }, React.createElement("span", null, "Deep mode (no early exit)"), React.createElement(Toggle, {
       on: deepHard,
       label: "Deep mode",
       onChange: v => setDeepHard(v)
+    })), D.goal && React.createElement("div", {
+      className: "row between setrow"
+    }, React.createElement("span", null, "Count it toward my goal"), React.createElement(Toggle, {
+      on: deepGoal,
+      label: "Count it toward my goal",
+      onChange: v => setDeepGoal(v)
     })), React.createElement("button", {
       className: "btn btn-ac btn-block mt-s",
-      onClick: () => setFocus({
-        task: null,
-        mins: deepMins,
-        deep: deepHard
-      })
-    }, `Start ${deepMins}-min ${deepHard ? "Deep Focus" : "focus session"}`), (td.deepDone || 0) > 0 && React.createElement("p", {
+      onClick: () => startDeep(deepHard)
+    }, `Start ${dm}-min ${deepHard ? "Deep Focus" : "focus session"}`), (td.deepDone || 0) > 0 && React.createElement("p", {
       className: "small ac-t mt-xs"
     }, plural(td.deepDone, "session"), " finished today")), React.createElement("div", {
       className: "card"
@@ -5030,7 +6056,15 @@ function App() {
           say("Reminders aren't available here. In-app alerts still work.", "warn");
         }
       }
-    }, "Turn on"))), React.createElement("div", {
+    }, "Turn on")), React.createElement("div", {
+      className: "row between setrow"
+    }, React.createElement("span", null, "Calendar reminders option in Tasks"), React.createElement(Toggle, {
+      on: !S.calHide,
+      label: "Calendar reminders option in Tasks",
+      onChange: v => upS({
+        calHide: !v
+      })
+    }))), React.createElement("div", {
       className: "card"
     }, React.createElement("h3", {
       className: "h3"
@@ -5052,7 +6086,10 @@ function App() {
     }, "Load demo week"), React.createElement("button", {
       className: "btn btn-ghost",
       onClick: openGuide
-    }, "Replay the tour"), canBackup && React.createElement("button", {
+    }, "Replay the tour"), React.createElement("button", {
+      className: "btn btn-ghost",
+      onClick: () => setRedo(true)
+    }, "Redo companion intro"), canBackup && React.createElement("button", {
       className: "btn btn-ghost",
       onClick: downloadBackup
     }, "Download backup"), canBackup && React.createElement("button", {
@@ -5165,7 +6202,7 @@ function App() {
     name: S.name,
     mins: focus.mins,
     deep: !!focus.deep,
-    onDeepEnd: endDeep,
+    onDeepEnd: (m, c) => endDeep(m, c, !!focus.goal),
     onExit: () => setFocus(null),
     onComplete: id => {
       completeTask(id);
@@ -5317,7 +6354,18 @@ function App() {
       aiReason: e.target.value
     })),
     placeholder: "Your reason for doing this"
-  }), React.createElement("div", {
+  }), D.goal && React.createElement("div", {
+    className: "row between setrow mt-s"
+  }, React.createElement("span", null, "Counts toward my goal", React.createElement("span", {
+    className: "small muted"
+  }, " (", D.goal.title, ")")), React.createElement(Toggle, {
+    on: !!tForm.goal,
+    label: "Counts toward my goal",
+    onChange: v => setTForm(f => ({
+      ...f,
+      goal: v
+    }))
+  })), React.createElement("div", {
     className: "preview mt-s",
     style: {
       borderLeftColor: tForm.color
@@ -5465,6 +6513,115 @@ function App() {
   }, u.t, " tasks, ", u.s, "-day streak")), React.createElement("b", {
     className: "ac-t"
   }, u.xp.toLocaleString(), " XP"))))), React.createElement(Modal, {
+    open: !!gForm,
+    onClose: () => setGForm(null),
+    width: 480,
+    label: "Your goal"
+  }, gForm && React.createElement(React.Fragment, null, React.createElement("h3", {
+    className: "h3"
+  }, D.goal ? "Edit your goal" : "Set your goal"), React.createElement("label", {
+    className: "field-l mt-s",
+    htmlFor: "g-title"
+  }, "What are you working toward?"), React.createElement("input", {
+    id: "g-title",
+    className: "input",
+    maxLength: 60,
+    value: gForm.title,
+    placeholder: "e.g. Get an A in chemistry",
+    onChange: e => setGForm(f => ({
+      ...f,
+      title: e.target.value
+    }))
+  }), React.createElement("div", {
+    className: "grid2 mt-s"
+  }, React.createElement("div", null, React.createElement("label", {
+    className: "field-l",
+    htmlFor: "g-total"
+  }, "Total hours it will take"), React.createElement("input", {
+    id: "g-total",
+    className: "input",
+    type: "number",
+    inputMode: "decimal",
+    min: 1,
+    value: gForm.totalH,
+    placeholder: "best guess, e.g. 50",
+    onChange: e => setGForm(f => ({
+      ...f,
+      totalH: e.target.value
+    }))
+  })), React.createElement("div", null, React.createElement("label", {
+    className: "field-l",
+    htmlFor: "g-done"
+  }, "Hours already done"), React.createElement("input", {
+    id: "g-done",
+    className: "input",
+    type: "number",
+    inputMode: "decimal",
+    min: 0,
+    value: gForm.doneH,
+    onChange: e => setGForm(f => ({
+      ...f,
+      doneH: e.target.value
+    }))
+  })), React.createElement("div", null, React.createElement("label", {
+    className: "field-l",
+    htmlFor: "g-min"
+  }, "Minutes on a work day"), React.createElement("input", {
+    id: "g-min",
+    className: "input",
+    type: "number",
+    inputMode: "numeric",
+    min: 5,
+    max: 480,
+    value: gForm.minPerDay,
+    onChange: e => setGForm(f => ({
+      ...f,
+      minPerDay: e.target.value
+    }))
+  })), React.createElement("div", null, React.createElement("label", {
+    className: "field-l",
+    htmlFor: "g-target"
+  }, "Target date (optional)"), React.createElement("input", {
+    id: "g-target",
+    className: "input",
+    type: "date",
+    min: addDays(D.day, 1),
+    value: gForm.target,
+    onChange: e => setGForm(f => ({
+      ...f,
+      target: e.target.value
+    }))
+  }))), React.createElement("label", {
+    className: "field-l mt-s"
+  }, "Days a week"), React.createElement("div", {
+    className: "seg"
+  }, [1, 2, 3, 4, 5, 6, 7].map(d => React.createElement("button", {
+    key: d,
+    className: +gForm.daysPerWeek === d ? "on" : "",
+    "aria-label": plural(d, "day") + " a week",
+    onClick: () => setGForm(f => ({
+      ...f,
+      daysPerWeek: d
+    }))
+  }, d))), React.createElement("p", {
+    className: "small muted mt-s"
+  }, "Not sure about the hours? Guess. The finish date corrects itself as you log real work, and you can change this any time."), React.createElement("div", {
+    className: "row gap mt"
+  }, D.goal && React.createElement("button", {
+    className: "btn btn-ghost",
+    onClick: () => {
+      up("goal", null);
+      setGForm(null);
+      say("Goal removed.", "ac", 3500);
+    }
+  }, "Remove"), React.createElement("button", {
+    className: "btn btn-ghost grow",
+    onClick: () => setGForm(null)
+  }, "Cancel"), React.createElement("button", {
+    className: "btn btn-ac grow2",
+    onClick: saveGoal,
+    disabled: !gOk
+  }, "Save goal")))), React.createElement(Modal, {
     open: !!pause,
     onClose: () => setPause(null),
     width: 440,
